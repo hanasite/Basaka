@@ -1,0 +1,9 @@
+[package]
+name = "basaka-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+basaka-core = { path = "../basaka-core" }
