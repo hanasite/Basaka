@@ -1,0 +1,57 @@
+{
+  "parentUuid": "b89d599d-56f2-4bd6-9400-84f7834ef801",
+  "isSidechain": false,
+  "message": {
+    "id": "a71e158f-b92b-4362-a0ca-5ed8ea839397",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-haiku-5-5",
+    "content": [
+      {
+        "type": "text",
+        "text": "DONE"
+      }
+    ],
+    "stop_reason": "end_turn",
+    "stop_sequence": null,
+    "usage": {
+      "input_tokens": 202,
+      "cache_creation_input_tokens": 0,
+      "cache_read_input_tokens": 15488,
+      "output_tokens": 3,
+      "output_tokens_details": {
+        "thinking_tokens": 0
+      },
+      "server_tool_use": {
+        "web_search_requests": 0,
+        "web_fetch_requests": 0
+      },
+      "service_tier": "standard",
+      "cache_creation": {
+        "ephemeral_1h_input_tokens": 0,
+        "ephemeral_5m_input_tokens": 0
+      },
+      "inference_geo": "",
+      "iterations": [],
+      "speed": "standard",
+      "fallback_credit": null
+    },
+    "stop_details": null
+  },
+  "apiBlockIndex": 1,
+  "requestRef": "54191339-5dd9-4071-989a-f6f623527eb2",
+  "requestedModel": "claude-haiku-5-5",
+  "promptCacheRequested": "5m",
+  "type": "assistant",
+  "uuid": "9667969d-c1c7-49c9-9f74-6ee04140c0aa",
+  "timestamp": "2026-12-23T14:12:49.094Z",
+  "effort": "medium",
+  "perTurnEffort": "medium",
+  "madeBy": "model",
+  "userType": "external",
+  "entrypoint": "sdk-cli",
+  "cwd": "C:\\Users\\<user>\\AppData\\Local\\Temp\\basaka-probe-work\\repo1",
+  "sessionId": "e49465a1-2e15-4212-a0de-b621e8ac8158",
+  "version": "2.1.357",
+  "gitBranch": "main"
+}

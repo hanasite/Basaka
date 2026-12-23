@@ -1,0 +1,13 @@
+{
+  "type": "call-started",
+  "sessionId": "e49465a1-2e15-4212-a0de-b621e8ac8158",
+  "timestamp": "2026-12-23T14:12:48.313Z",
+  "toolUseId": "call_00_JS7Ep82BKOyjtyeixuUP9917",
+  "name": "Write",
+  "input": {
+    "file_path": "C:\\Users\\<user>\\AppData\\Local\\Temp\\basaka-probe-work\\repo1\\hello.txt",
+    "content": "hi"
+  },
+  "promptUuid": "b2f082f9-a7c7-42ab-b773-d1d51b9d4a79",
+  "lastRowUuid": "b2f082f9-a7c7-42ab-b773-d1d51b9d4a79"
+}

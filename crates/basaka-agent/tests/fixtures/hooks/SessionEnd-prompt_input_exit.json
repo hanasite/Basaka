@@ -1,0 +1,8 @@
+{
+  "session_id": "ff4f98ab-b0c6-46f1-845b-84228e147f6d",
+  "transcript_path": "C:\\Users\\<user>\\AppData\\Local\\Temp\\basaka-probe-work\\cfg-pty\\projects\\C--Users-<user>-AppData-Local-Temp-basaka-probe-work-repo1\\ff4f98ab-b0c6-46f1-845b-84228e147f6d.jsonl",
+  "cwd": "C:\\Users\\<user>\\AppData\\Local\\Temp\\basaka-probe-work\\repo1",
+  "prompt_id": "d84d8182-ccd9-4718-9844-b9969337d649",
+  "hook_event_name": "SessionEnd",
+  "reason": "prompt_input_exit"
+}

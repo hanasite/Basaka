@@ -1,0 +1,67 @@
+{
+  "session_id": "fa89895e-35a6-45ad-8436-efe8bd8d9f72",
+  "transcript_path": "C:\\Users\\<user>\\AppData\\Local\\Temp\\basaka-probe-work\\cfg-hooks\\projects\\C--Users-<user>-AppData-Local-Temp-basaka-probe-work-repo1\\fa89895e-35a6-45ad-8436-efe8bd8d9f72.jsonl",
+  "cwd": "C:\\Users\\<user>\\AppData\\Local\\Temp\\basaka-probe-work\\repo1",
+  "prompt_id": "f132d708-2bc7-470a-b3ab-5b7f6ce5d8ba",
+  "permission_mode": "default",
+  "effort": {
+    "level": "medium"
+  },
+  "model": "claude-haiku-5-5",
+  "context_window": {
+    "context_window_size": 1000000
+  },
+  "hook_event_name": "PostToolUse",
+  "tool_name": "Agent",
+  "tool_input": {
+    "description": "Reply SUB",
+    "prompt": "Reply with exactly: SUB",
+    "subagent_type": "general-purpose",
+    "run_in_background": false
+  },
+  "tool_response": {
+    "status": "completed",
+    "prompt": "Reply with exactly: SUB",
+    "agentId": "adb464d7e80dd5736",
+    "agentType": "general-purpose",
+    "harnessNoteCount": 0,
+    "harnessTailCount": 0,
+    "adviceNotes": [],
+    "harnessSectionHash": "11e8f52fac0a988a",
+    "content": [
+      {
+        "type": "text",
+        "text": "SUB"
+      }
+    ],
+    "resolvedModel": "claude-haiku-5-5",
+    "totalDurationMs": 1220,
+    "totalTokens": 11160,
+    "totalToolUseCount": 0,
+    "usage": {
+      "output_tokens_details": {
+        "thinking_tokens": 16
+      },
+      "input_tokens": 11142,
+      "cache_creation_input_tokens": 0,
+      "cache_read_input_tokens": 0,
+      "output_tokens": 18,
+      "server_tool_use": {
+        "web_search_requests": 0,
+        "web_fetch_requests": 0
+      },
+      "service_tier": "standard",
+      "cache_creation": {
+        "ephemeral_1h_input_tokens": 0,
+        "ephemeral_5m_input_tokens": 0
+      },
+      "inference_geo": "",
+      "iterations": [],
+      "speed": "standard",
+      "fallback_credit": null
+    },
+    "canContinueAgent": true
+  },
+  "tool_use_id": "call_00_4YA0HZRDJfhdqXzDiRxk3259",
+  "duration_ms": 1220
+}

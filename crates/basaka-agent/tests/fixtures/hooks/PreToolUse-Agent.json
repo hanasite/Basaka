@@ -1,0 +1,23 @@
+{
+  "session_id": "fa89895e-35a6-45ad-8436-efe8bd8d9f72",
+  "transcript_path": "C:\\Users\\<user>\\AppData\\Local\\Temp\\basaka-probe-work\\cfg-hooks\\projects\\C--Users-<user>-AppData-Local-Temp-basaka-probe-work-repo1\\fa89895e-35a6-45ad-8436-efe8bd8d9f72.jsonl",
+  "cwd": "C:\\Users\\<user>\\AppData\\Local\\Temp\\basaka-probe-work\\repo1",
+  "prompt_id": "f132d708-2bc7-470a-b3ab-5b7f6ce5d8ba",
+  "permission_mode": "default",
+  "effort": {
+    "level": "medium"
+  },
+  "model": "claude-haiku-5-5",
+  "context_window": {
+    "context_window_size": 1000000
+  },
+  "hook_event_name": "PreToolUse",
+  "tool_name": "Agent",
+  "tool_input": {
+    "description": "Reply SUB",
+    "prompt": "Reply with exactly: SUB",
+    "subagent_type": "general-purpose",
+    "run_in_background": false
+  },
+  "tool_use_id": "call_00_4YA0HZRDJfhdqXzDiRxk3259"
+}

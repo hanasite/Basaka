@@ -1,0 +1,27 @@
+{
+  "session_id": "ff4f98ab-b0c6-46f1-845b-84228e147f6d",
+  "transcript_path": "C:\\Users\\<user>\\AppData\\Local\\Temp\\basaka-probe-work\\cfg-pty\\projects\\C--Users-<user>-AppData-Local-Temp-basaka-probe-work-repo1\\ff4f98ab-b0c6-46f1-845b-84228e147f6d.jsonl",
+  "cwd": "C:\\Users\\<user>\\AppData\\Local\\Temp\\basaka-probe-work\\repo1",
+  "prompt_id": "cfd58958-1498-449c-bb43-165d1498df7b",
+  "permission_mode": "default",
+  "effort": {
+    "level": "medium"
+  },
+  "model": "claude-haiku-5-5",
+  "context_window": {
+    "context_window_size": 1000000
+  },
+  "hook_event_name": "PermissionRequest",
+  "tool_name": "Write",
+  "tool_input": {
+    "file_path": "C:\\Users\\<user>\\AppData\\Local\\Temp\\basaka-probe-work\\repo1\\pty2.txt",
+    "content": "hi\n"
+  },
+  "permission_suggestions": [
+    {
+      "type": "setMode",
+      "mode": "acceptEdits",
+      "destination": "session"
+    }
+  ]
+}

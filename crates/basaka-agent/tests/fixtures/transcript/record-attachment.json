@@ -1,0 +1,33 @@
+{
+  "parentUuid": "b2f082f9-a7c7-42ab-b773-d1d51b9d4a79",
+  "isSidechain": false,
+  "attachment": {
+    "type": "environment",
+    "snapshot": {
+      "workingDirectory": "C:\\Users\\<user>\\AppData\\Local\\Temp\\basaka-probe-work\\repo1",
+      "isWorktree": false,
+      "isGitRepo": true,
+      "additionalWorkingDirectories": [
+        "C:/Users/<user>/AppData/Local/Temp/basaka-probe-work/repo1"
+      ],
+      "platform": "win32",
+      "shell": "PowerShell",
+      "osVersion": "Windows 11 Home China 10.0.26200"
+    }
+  },
+  "type": "attachment",
+  "uuid": "d2ce677f-427e-41d3-b32a-c70b8e42c2bf",
+  "timestamp": "2026-12-23T14:12:46.752Z",
+  "rendered": [
+    {
+      "content": "<system-reminder>\n# Environment\nYou have been invoked in the following environment: \n - Primary working directory: C:\\Users\\<user>\\AppData\\Local\\Temp\\basaka-probe-work\\repo1\n - Is a git repository: true\n - Additional working directories:\n  - C:/Users/<user>/AppData/Local/Temp/basaka-probe-work/repo1...<truncated>"
+    }
+  ],
+  "renderedRole": "system",
+  "userType": "external",
+  "entrypoint": "sdk-cli",
+  "cwd": "C:\\Users\\<user>\\AppData\\Local\\Temp\\basaka-probe-work\\repo1",
+  "sessionId": "e49465a1-2e15-4212-a0de-b621e8ac8158",
+  "version": "2.1.357",
+  "gitBranch": "main"
+}

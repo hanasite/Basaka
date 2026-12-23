@@ -1,0 +1,22 @@
+{
+  "type": "api-request-blob",
+  "sessionId": "e49465a1-2e15-4212-a0de-b621e8ac8158",
+  "hash": "f0141c4a42bb7307bfed17cd00c8fb3a410c51fe09f161b5a0af6c3af9e88dc7",
+  "message": {
+    "role": "user",
+    "content": [
+      {
+        "type": "text",
+        "text": "<system-reminder>\nCodebase and user instructions are shown below. Be sure to adhere to these instructions. IMPORTANT: These instructions OVERRIDE any default behavior and you MUST follow them exactly as written.\n\nContents of C:\\Users\\<user>\\AGENTS.md (project instructions, checked into the codebase)...<truncated>"
+      },
+      {
+        "type": "text",
+        "text": "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n# gitStatus\nThis is the git status at the start of the conversation. Note that this status is a snapshot in time, and will not update during the conversation.\n\nCurrent branch: main\n\nMain branch (you will usually...<truncated>"
+      },
+      {
+        "type": "text",
+        "text": "Use the Write tool to create hello.txt containing exactly: hi. Then reply DONE."
+      }
+    ]
+  }
+}

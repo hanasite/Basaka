@@ -1,0 +1,155 @@
+{
+  "_comment": "Example CLAUDE_CONFIG_DIR/settings.json for Basaka probe: provider env copied from cc-switch-managed ~/.claude/settings.json (redacted here) + hooks. On Windows hook command runs under PowerShell by default; quote-free or PowerShell-quoted paths required.",
+  "env": {
+    "ANTHROPIC_AUTH_TOKEN": "<redacted-secret>",
+    "ANTHROPIC_BASE_URL": "<value>",
+    "ANTHROPIC_DEFAULT_FABLE_MODEL": "<value>",
+    "ANTHROPIC_DEFAULT_FABLE_MODEL_NAME": "<value>",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "<value>",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME": "<value>",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "<value>",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL_NAME": "<value>",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "<value>",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL_NAME": "<value>",
+    "ENABLE_TOOL_SEARCH": "<value>",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL_DESCRIPTION": "<value>",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL_DESCRIPTION": "<value>",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL_DESCRIPTION": "<value>",
+    "ANTHROPIC_DEFAULT_FABLE_MODEL_DESCRIPTION": "<value>"
+  },
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "<python.exe> <probe-work>/hooks/hook_recorder.py SessionStart probe 0"
+          },
+          {
+            "type": "command",
+            "command": "echo OS=%OS% SHELL=$SHELL > \"<probe-work>/evidence/hook_shell.txt\""
+          }
+        ],
+        "matcher": "startup|resume|clear|compact"
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "<python.exe> <probe-work>/hooks/hook_recorder.py UserPromptSubmit probe 0"
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "<python.exe> <probe-work>/hooks/hook_recorder.py PreToolUse probe 0"
+          }
+        ],
+        "matcher": "*"
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "<python.exe> <probe-work>/hooks/hook_recorder.py PostToolUse probe 0"
+          }
+        ],
+        "matcher": "*"
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "<python.exe> <probe-work>/hooks/hook_recorder.py PostToolUseFailure probe 0"
+          }
+        ],
+        "matcher": "*"
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "<python.exe> <probe-work>/hooks/hook_recorder.py Stop probe 0"
+          }
+        ]
+      }
+    ],
+    "StopFailure": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "<python.exe> <probe-work>/hooks/hook_recorder.py StopFailure probe 0"
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "<python.exe> <probe-work>/hooks/hook_recorder.py SubagentStart probe 0"
+          }
+        ],
+        "matcher": "*"
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "<python.exe> <probe-work>/hooks/hook_recorder.py SubagentStop probe 0"
+          }
+        ],
+        "matcher": "*"
+      }
+    ],
+    "Notification": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "<python.exe> <probe-work>/hooks/hook_recorder.py Notification probe 0"
+          }
+        ],
+        "matcher": "*"
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "<python.exe> <probe-work>/hooks/hook_recorder.py SessionEnd probe 0"
+          }
+        ],
+        "matcher": "*"
+      }
+    ],
+    "PermissionRequest": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "<python.exe> <probe-work>/hooks/hook_recorder.py PermissionRequest probe 0"
+          }
+        ],
+        "matcher": "*"
+      }
+    ]
+  }
+}

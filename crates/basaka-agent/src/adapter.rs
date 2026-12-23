@@ -5,12 +5,46 @@
 //! perform no process spawning themselves; the engine consumes `LaunchPlan`.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::PathBuf;
 
 use basaka_core::agent::AgentProfile;
 use basaka_core::error::BasakaError;
 use basaka_core::ids::ConversationId;
 use serde::{Deserialize, Serialize};
+
+/// Returns true when an environment variable name likely carries a secret
+/// (token, key, password, credentials). Used to redact `Debug` output.
+pub fn is_sensitive_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    [
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "API_KEY",
+        "APIKEY",
+        "AUTH",
+        "CREDENTIAL",
+        "PRIVATE_KEY",
+    ]
+    .iter()
+    .any(|needle| upper.contains(needle))
+}
+
+/// Copy of an env map with sensitive values replaced by `<redacted>`.
+pub fn redacted_env(env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    env.iter()
+        .map(|(k, v)| {
+            let shown = if is_sensitive_env_key(k) {
+                "<redacted>".to_string()
+            } else {
+                v.clone()
+            };
+            (k.clone(), shown)
+        })
+        .collect()
+}
 
 /// Observation and lifecycle features an adapter supports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -36,7 +70,10 @@ pub struct AgentDetect {
 ///
 /// `env` entries are added to the child environment, `env_removed` entries are
 /// removed from it, and `cwd` is the working directory for the child.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// `Debug` redacts sensitive `env` values (see [`redacted_env`]); `Serialize`
+/// is not redacted and must only be used for internal transport, never logs.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct LaunchPlan {
     pub program: PathBuf,
@@ -45,16 +82,44 @@ pub struct LaunchPlan {
     pub env_removed: Vec<String>,
     pub cwd: PathBuf,
     pub config_dir: Option<PathBuf>,
+    /// Effective provider session id (preassigned, resumed, or generated).
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+
+impl fmt::Debug for LaunchPlan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LaunchPlan")
+            .field("program", &self.program)
+            .field("args", &self.args)
+            .field("env", &redacted_env(&self.env))
+            .field("env_removed", &self.env_removed)
+            .field("cwd", &self.cwd)
+            .field("config_dir", &self.config_dir)
+            .field("session_id", &self.session_id)
+            .finish()
+    }
 }
 
 /// Hook forwarding command and environment injected into the agent process.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// `Debug` redacts sensitive `env` values; `Serialize` is not redacted.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct HookWiring {
     /// Command line the agent runs for each hooked event.
     pub command: String,
     /// Environment variables that command expects (e.g. URL and run token).
     pub env: BTreeMap<String, String>,
+}
+
+impl fmt::Debug for HookWiring {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HookWiring")
+            .field("command", &self.command)
+            .field("env", &redacted_env(&self.env))
+            .finish()
+    }
 }
 
 /// Inputs available when building a launch plan.
@@ -64,7 +129,14 @@ pub struct LaunchContext {
     pub worktree_path: PathBuf,
     pub config_dir: PathBuf,
     pub conversation_id: ConversationId,
+    /// Resume an existing provider session (`--resume <id>`). Takes
+    /// precedence over `new_session_id` when both are set.
     pub resume_session_id: Option<String>,
+    /// Preassigned uuid for a new conversation (`--session-id <uuid>`).
+    /// When neither this nor `resume_session_id` is set, the adapter
+    /// generates a uuid and reports it in `LaunchPlan::session_id`.
+    #[serde(default)]
+    pub new_session_id: Option<String>,
     pub hook: Option<HookWiring>,
 }
 
@@ -138,6 +210,10 @@ mod tests {
                 env_removed: vec!["MOCK_LEGACY_VAR".into()],
                 cwd: ctx.worktree_path.clone(),
                 config_dir: Some(ctx.config_dir.clone()),
+                session_id: ctx
+                    .resume_session_id
+                    .clone()
+                    .or_else(|| ctx.new_session_id.clone()),
             })
         }
     }
@@ -160,6 +236,7 @@ mod tests {
             config_dir: PathBuf::from("/tmp/config"),
             conversation_id: "conv-1".into(),
             resume_session_id: resume.map(str::to_string),
+            new_session_id: None,
             hook,
         }
     }
@@ -257,9 +334,84 @@ mod tests {
             env_removed: vec!["CLAUDE_CONFIG_DIR".into()],
             cwd: PathBuf::from("/tmp/wt"),
             config_dir: None,
+            session_id: Some("s".into()),
         };
         let back: LaunchPlan =
             serde_json::from_value(serde_json::to_value(&plan).unwrap()).unwrap();
         assert_eq!(back, plan);
+    }
+
+    #[test]
+    fn debug_output_redacts_sensitive_env_values() {
+        let mut env = BTreeMap::new();
+        env.insert("ANTHROPIC_AUTH_TOKEN".into(), "super-secret-token".into());
+        env.insert("ANTHROPIC_BASE_URL".into(), "http://127.0.0.1:1".into());
+        env.insert("BASAKA_HOOK_TOKEN".into(), "hook-secret".into());
+        let plan = LaunchPlan {
+            program: PathBuf::from("claude"),
+            args: vec![],
+            env,
+            env_removed: vec![],
+            cwd: PathBuf::from("/tmp/wt"),
+            config_dir: None,
+            session_id: None,
+        };
+        let debug = format!("{plan:?}");
+        assert!(!debug.contains("super-secret-token"));
+        assert!(!debug.contains("hook-secret"));
+        assert!(debug.contains("http://127.0.0.1:1"));
+        assert!(debug.contains("<redacted>"));
+
+        let mut hook_env = BTreeMap::new();
+        hook_env.insert("BASAKA_HOOK_TOKEN".into(), "hook-secret".into());
+        let wiring = HookWiring {
+            command: "basaka-hook hook-forward".into(),
+            env: hook_env,
+        };
+        let debug = format!("{wiring:?}");
+        assert!(!debug.contains("hook-secret"));
+        assert!(debug.contains("basaka-hook hook-forward"));
+
+        let ctx = LaunchContext {
+            worktree_path: PathBuf::from("/tmp/wt"),
+            config_dir: PathBuf::from("/tmp/cfg"),
+            conversation_id: "conv-1".into(),
+            resume_session_id: None,
+            new_session_id: Some("uuid-1".into()),
+            hook: Some(wiring),
+        };
+        assert!(!format!("{ctx:?}").contains("hook-secret"));
+    }
+
+    #[test]
+    fn launch_context_json_defaults_new_session_id() {
+        let value = serde_json::json!({
+            "worktree_path": "/tmp/wt",
+            "config_dir": "/tmp/cfg",
+            "conversation_id": "conv-1",
+            "resume_session_id": null,
+            "hook": null
+        });
+        let ctx: LaunchContext = serde_json::from_value(value).unwrap();
+        assert_eq!(ctx.new_session_id, None);
+    }
+
+    #[test]
+    fn sensitive_key_classification() {
+        assert!(is_sensitive_env_key("ANTHROPIC_AUTH_TOKEN"));
+        assert!(is_sensitive_env_key("ANTHROPIC_API_KEY"));
+        assert!(is_sensitive_env_key("BASAKA_HOOK_TOKEN"));
+        assert!(is_sensitive_env_key("db_password"));
+        assert!(!is_sensitive_env_key("ANTHROPIC_BASE_URL"));
+        assert!(!is_sensitive_env_key("ENABLE_TOOL_SEARCH"));
+        let mut env = BTreeMap::new();
+        env.insert("X_TOKEN".into(), "t".into());
+        env.insert("PLAIN".into(), "p".into());
+        let redacted = redacted_env(&env);
+        assert_eq!(
+            redacted.get("X_TOKEN").map(String::as_str),
+            Some("<redacted>")
+        );
+        assert_eq!(redacted.get("PLAIN").map(String::as_str), Some("p"));
     }
 }
