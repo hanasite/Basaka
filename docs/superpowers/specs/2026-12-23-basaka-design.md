@@ -216,8 +216,21 @@ Cargo workspace 建议：`crates/basaka-core`（事件模型）、`crates/basaka
 - 方案候选：
   - A. Basaka 自维护会话目录：通过 provider 配置目录覆盖（如 Claude Code 的 `CLAUDE_CONFIG_DIR`）或注入 `--settings` 把 hooks/配置与会话存到仓库外或 `.basaka/` 下；风险是要确认登录态/凭据是否受影响，需实测。
   - B. 共用日常配置，靠 worktree cwd 隔离（Claude Code 按 cwd 归档会话，worktree 路径不同天然分开）；代价是 Basaka 管理的会话仍会出现在该 worktree 的 resume 列表里。
-- 倾向：默认 A（Basaka 自己的会话区），可选附着/导入用户已有会话作为顶层入口。
+- 倾向：默认 A（Basaka 自己的会话区），B 做兜底；日常配置可选择导入到 A。
 - session id 由 Basaka 记录（provider session id、lane、类型），支持 `resume <id>` 复用。
+
+### 9.9 记忆（memory）处理
+问题：agent 会写持久化记忆（Claude Code：仓库内 CLAUDE.md、用户级 ~/.claude/CLAUDE.md、按项目自动 memory；其他 agent 类似如 AGENTS.md/GEMINI.md）。A 模式下配置目录分离，记忆会分叉、看不到日常记忆。
+
+按作用域分层处理：
+1. **仓库内记忆（CLAUDE.md / AGENTS.md 等，随仓库提交）**：随分支/worktree 天然存在，A/B 模式都不受影响，作为主来源。
+2. **用户全局记忆与配置（用户级 CLAUDE.md、skills、settings 等）**：首次启用 A 模式时提供 `basaka import`，从日常配置目录复制/选择性导入到 Basaka 配置目录，由用户审阅。
+3. **自动记忆（按项目路径归档）**：A 模式下 agent 写入的自动记忆落在 Basaka 目录内；Basaka 提供"记忆变更审阅"，用户确认后再写回日常记忆（不做静默双向同步，避免污染与并发写坏）。是否可对自动记忆目录做受控映射（指向日常项目记忆目录）待实测。
+4. **写回策略**：Basaka 管理的 agent 对用户全局记忆的修改视为待审变更，在 UI 里展示 diff 供确认。
+
+B 模式（共用配置目录）下记忆天然共享，但会话/记忆变更会出现在日常区域，作为兜底选项。
+
+默认顶层会话：新建一个（存在 Basaka 会话区）；可选用 resume 沿用日常对话。
 
 ## 10. 参考
 
