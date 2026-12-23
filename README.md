@@ -8,3 +8,7 @@
 设计文档：[docs/superpowers/specs/2026-12-23-basaka-design.md](docs/superpowers/specs/2026-12-23-basaka-design.md)
 
 （状态：头脑风暴阶段，设计尚未定稿。）
+
+## 许可证
+
+[Apache-2.0](LICENSE)

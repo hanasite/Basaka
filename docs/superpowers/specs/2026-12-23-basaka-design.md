@@ -91,7 +91,44 @@ Basaka 的切入点：把 git DAG 当作 agent 工作的共享时间线。轨道
 - 画布渲染方案
 - 合并闸门中「半自动」的具体交互形态
 
-## 8. 参考
+## 8. Orca 并发模型拆解（Basaka 借鉴）
+
+### 8.1 隔离层：worktree-per-task
+- 每个仓库有 base ref（通常 `origin/main`）；每个 worktree 有 start-from ref（base、其他本地分支、某个 SHA、远端分支）。
+- 每个 worktree 拥有独立分支、独立磁盘文件、独立 agent 终端（以及编辑器/浏览器标签）。
+- 创建在后台进行（`git fetch` + `git worktree add`），侧栏显示进度行，可取消/重试。
+- gitignored 依赖的补齐：`orca.yaml` 的 `worktree.sharedDirectories`（符号链接共享）与 `.worktreeinclude`（复制到每个 worktree）。
+- 删除 worktree 同时删除目录与分支；若分支有未合并提交，git 拒绝删除时保留分支并提示 Review N Branches。
+
+### 8.2 会话层：agent session 状态
+- agent session = 一个 worktree 里一个终端里的一个 CLI agent 进程。
+- 状态：working（spinner）、needs-you（等待权限/输入）、done、blocked/failed、idle；来源是终端 OSC 标题序列 + agent hooks + 各 CLI 的 transcript 解析器。
+- 子代理（Claude/Codex 的嵌套 subagent）可作为父行下的可展开子项显示。
+- 默认以完全自主参数启动各 CLI；退出后显示 Restart 芯片；working→idle 触发通知。
+
+### 8.3 编排层（experimental）
+- **Run**：持久命名空间 + coordinator 收件箱，不负责调度。
+- **Task**：spec、依赖、状态 `pending/ready/dispatched/completed/failed/blocked`。
+- **Dispatch**：任务在一个终端上的一次尝试，是 `worker_done` 与心跳的生命周期权威。
+- **Message**：收件箱邮件，类型含 `status`、`dispatch`、`worker_done`、`escalation`、`question`、`heartbeat` 等。
+- **Decision gate**：coordinator 持有的问题，未解决前阻塞任务；`gate-create` / `gate-resolve`，先到先得。
+- 监督循环：coordinator `check --wait` 长轮询收件箱（FIFO 投递，需 `ack` 才消费），worker 完成后发 `worker_done`（带 taskId + dispatchId + outcome + files-modified），长任务发 `heartbeat`，阻塞用 `ask` 向 coordinator 提问。
+- 嵌套 worker 默认深度 4；停止 worker 会连同其 helpers 一起停止。
+- 群组寻址：`@all`、`@idle`、`@claude`、`@codex`、`@worktree:<id>` 等，作用域限于发送者所在 Run 的活跃 dispatch；另有 `run:<id>`、`dispatch:<id>`。
+- 联邦 worker：`--on <host>` 跨机器放置，后续命令按 Dispatch ID 路由。
+- Worker 合约：派发时注入 preamble，告知 worker 如何回报；重试放置必须显式指定，不继承原放置。
+
+### 8.4 合并与审核
+- Orca 不做自动合并：diff 相对 start-from ref 审阅，可在 diff 上做行级批注并批量发回 agent 修改；commit、push、开 PR、stack PR 内联在流程里；最终由人审后合并/清理 worktree。
+
+### 8.5 Basaka 借鉴与改进
+- 直接借鉴：worktree-per-lane、session 状态检测（hooks + OSC + transcript）、收件箱 + ack + 长轮询、dispatch 生命周期与 worker 合约、decision gate。
+- 改进 1：DAG 为主界面，轨道 = worktree = 会话，协调者的收件箱与消息直接画在轨道上。
+- 改进 2：冲突与合并闸门可视化（merge-tree 预演 + 虚线冲突边 + 三档策略），补齐 Orca 不自动合并的空白。
+- 改进 3：通信拓扑从 coordinator 中心扩展为 1:1、1:多、全局，跨 Run/跨分支可达。
+- 改进 4：任务分层：人类对接 agent → 分支 agent → 子任务。
+
+## 9. 参考
 
 - Orca: https://orca.dev/docs/cli/orchestration
 - GitButler: https://blog.gitbutler.com/gitbutler-0-23
