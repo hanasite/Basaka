@@ -8,6 +8,7 @@ import {
 } from '../store/graphStore';
 import { cancelRunsRefreshTimer, resetRunsStore, useRunsStore } from '../store/runsStore';
 import { resetUiStore, useUiStore } from '../store/uiStore';
+import { resetMergeStore, useMergeStore } from '../store/mergeStore';
 import type {
   AttachResult,
   Conversation,
@@ -203,6 +204,9 @@ class FakeBridge {
       }),
       'lane.display_set': (params) => params,
       'lane.display_clear': () => ({ cleared: true }),
+      'merge.list': () => [],
+      'diff.commit': () => [],
+      'diff.branch': () => [],
       ...overrides,
     };
   }
@@ -221,6 +225,7 @@ function setup(overrides: Record<string, RpcHandler> = {}): FakeBridge {
   const platformBridge = bridge as unknown as PlatformBridge;
   useGraphStore.getState().attachBridge(platformBridge);
   useRunsStore.getState().attachBridge(platformBridge);
+  useMergeStore.getState().attachBridge(platformBridge);
   return bridge;
 }
 
@@ -230,6 +235,7 @@ beforeEach(() => {
   resetGraphStore();
   resetRunsStore();
   resetUiStore();
+  resetMergeStore();
 });
 
 afterEach(() => {
@@ -239,6 +245,7 @@ afterEach(() => {
   resetGraphStore();
   resetRunsStore();
   resetUiStore();
+  resetMergeStore();
   vi.restoreAllMocks();
 });
 
@@ -451,7 +458,7 @@ describe('Sidebar lanes tab', () => {
 });
 
 describe('Sidebar commit tab', () => {
-  it('shows selected commit details with a disabled diff placeholder', () => {
+  it('shows selected commit details and opens the commit diff', async () => {
     setup();
     useGraphStore.setState({
       repoId: 'r1',
@@ -475,6 +482,25 @@ describe('Sidebar commit tab', () => {
     expect(screen.getByText('Initial commit')).toBeTruthy();
     expect(screen.getByText('abcdef1')).toBeTruthy();
     const diffButton = screen.getByRole('button', { name: 'Show diff' }) as HTMLButtonElement;
-    expect(diffButton.disabled).toBe(true);
+    expect(diffButton.disabled).toBe(false);
+    fireEvent.click(diffButton);
+
+    await waitFor(() => {
+      expect(bridge.rpcCalls('diff.commit')).toHaveLength(1);
+    });
+    expect(bridge.rpcCalls('diff.commit')[0]).toEqual({ oid: 'abcdef1234567890' });
+    expect(await screen.findByText('No changes to review')).toBeTruthy();
+  });
+
+  it('renders the merge tab with the gate panel and diff view', async () => {
+    setup();
+    useGraphStore.setState({ refs: [] });
+    useUiStore.setState({ sidebarTab: 'merge' });
+
+    render(<Sidebar />);
+
+    expect(screen.getByRole('tab', { name: 'Merge' })).toBeTruthy();
+    expect(screen.getByLabelText('Merge gate')).toBeTruthy();
+    expect(screen.getByLabelText('Diff review')).toBeTruthy();
   });
 });

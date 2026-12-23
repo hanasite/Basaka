@@ -1,4 +1,5 @@
 import { useGraphStore } from '../store/graphStore';
+import { useMergeStore } from '../store/mergeStore';
 import type { CommitInfo, WorktreeInfo } from '../engine/types';
 
 function formatTimestamp(ts: number): string {
@@ -70,7 +71,10 @@ export function CommitDetails() {
             : headWorktrees.map((worktree) => worktree.path).join(', ')}
         </dd>
       </dl>
-      <button type="button" disabled title="Phase 4">
+      <button
+        type="button"
+        onClick={() => void useMergeStore.getState().openCommitDiff(commit.oid)}
+      >
         Show diff
       </button>
     </section>

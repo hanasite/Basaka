@@ -3,7 +3,7 @@ import type { AttachResult } from '../engine/types';
 import type { ConnectionState, RunOutputChunk } from '../bridge/types';
 import { DEFAULT_VIEWPORT, type Viewport } from '../canvas/viewport';
 
-export type SidebarTab = 'commit' | 'worktrees' | 'conversations' | 'lanes';
+export type SidebarTab = 'commit' | 'worktrees' | 'conversations' | 'lanes' | 'merge';
 
 export type RunStreamEvent =
   | { type: 'snapshot'; snapshot: AttachResult }

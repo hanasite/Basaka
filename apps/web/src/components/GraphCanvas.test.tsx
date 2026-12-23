@@ -4,13 +4,14 @@ import { GraphCanvas } from './GraphCanvas';
 import { resetGraphStore, useGraphStore } from '../store/graphStore';
 import { resetRunsStore, useRunsStore } from '../store/runsStore';
 import { resetUiStore, useUiStore } from '../store/uiStore';
+import { resetMergeStore, useMergeStore } from '../store/mergeStore';
 import {
   DEFAULT_METRICS,
   DEFAULT_VIEWPORT,
   nodeWorldPosition,
   worldToScreen,
 } from '../canvas/viewport';
-import type { CommitInfo, Lane, RefEntry } from '../engine/types';
+import type { CommitInfo, Lane, MergeGate, RefEntry } from '../engine/types';
 
 interface RecordingContext {
   fillText: ReturnType<typeof vi.fn>;
@@ -19,6 +20,7 @@ interface RecordingContext {
   stroke: ReturnType<typeof vi.fn>;
   fill: ReturnType<typeof vi.fn>;
   strokeRect: ReturnType<typeof vi.fn>;
+  setLineDash: ReturnType<typeof vi.fn>;
   [key: string]: unknown;
 }
 
@@ -30,6 +32,7 @@ function createRecordingContext(): RecordingContext {
     stroke: vi.fn(),
     fill: vi.fn(),
     strokeRect: vi.fn(),
+    setLineDash: vi.fn(),
     canvas: null,
     fillStyle: '',
     strokeStyle: '',
@@ -116,6 +119,7 @@ beforeEach(() => {
   resetGraphStore();
   resetRunsStore();
   resetUiStore();
+  resetMergeStore();
 });
 
 afterEach(() => {
@@ -123,6 +127,7 @@ afterEach(() => {
   resetGraphStore();
   resetRunsStore();
   resetUiStore();
+  resetMergeStore();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -298,5 +303,50 @@ describe('GraphCanvas', () => {
     expect(texts).toContain('FH');
     const badgeFills = ctx.arc.mock.calls.filter((call) => call[2] === 4);
     expect(badgeFills.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('draws dashed conflict lane highlights when a conflict gate exists', () => {
+    const conflictCommits: CommitInfo[] = [
+      { ...commits[0] },
+      {
+        oid: 'b',
+        parents: [],
+        author_ts: 1,
+        committer_ts: 1,
+        subject: 'second commit',
+        refs: ['refs/heads/feat/x'],
+      },
+    ];
+    setGraphData({ commits: conflictCommits, lanes: [] });
+    const conflictGate: MergeGate = {
+      id: 'g1',
+      repo_id: 'r1',
+      source_ref: 'refs/heads/feat/x',
+      source_oid: 'b',
+      target_ref: 'refs/heads/main',
+      target_oid: 'a',
+      merge_base: 'a',
+      strategy: 'merge_commit',
+      snapshot: null,
+      state: 'conflict',
+      created_at: '2026-12-24T00:00:00.000Z',
+      updated_at: '2026-12-24T00:00:00.000Z',
+      approved_by: null,
+      result_oid: null,
+      failure: null,
+    };
+    useMergeStore.setState({ gates: [conflictGate], activeGateId: 'g1' });
+
+    render(<GraphCanvas />);
+
+    expect(ctx.setLineDash).toHaveBeenCalledWith([6, 4]);
+    expect(ctx.setLineDash).toHaveBeenCalledWith([]);
+  });
+
+  it('does not draw conflict highlights without a conflict gate', () => {
+    setGraphData();
+    render(<GraphCanvas />);
+
+    expect(ctx.setLineDash).not.toHaveBeenCalled();
   });
 });

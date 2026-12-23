@@ -1,4 +1,5 @@
 import type { PlatformBridge, StreamHandlers } from '../bridge/types';
+import type { EventEnvelope } from '../engine/types';
 import type { GraphState } from './graphStore';
 import type { RunsState } from './runsStore';
 import { emitRunStream, useUiStore } from './uiStore';
@@ -18,6 +19,7 @@ export function createEngineController(
   bridge: PlatformBridge,
   graphStore: StateSource<GraphState>,
   runsStore: StateSource<RunsState>,
+  onEvents?: (events: EventEnvelope[]) => void,
 ): EngineController {
   let connected = false;
   let stopped = false;
@@ -59,6 +61,7 @@ export function createEngineController(
       }
       if (graphStore.getState().lastSeq > before) {
         runsStore.getState().applyEvents([event]);
+        onEvents?.([event]);
       }
     },
 

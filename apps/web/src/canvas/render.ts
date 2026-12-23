@@ -72,6 +72,11 @@ export interface WorktreeRunInfo {
   observation: ObservationLevel;
 }
 
+export interface ConflictHighlight {
+  sourceRef: string;
+  targetRef: string;
+}
+
 export interface DrawGraphArgs {
   layout: GraphLayout;
   viewport: Viewport;
@@ -83,6 +88,20 @@ export interface DrawGraphArgs {
   runByWorktree: Record<string, WorktreeRunInfo>;
   dirtyByWorktree: Record<string, boolean>;
   selectedOid?: string | null;
+  conflict?: ConflictHighlight | null;
+}
+
+function cleanRef(ref: string): string {
+  return ref.startsWith('HEAD -> ') ? ref.slice('HEAD -> '.length) : ref;
+}
+
+function refMatches(ref: string, wanted: string): boolean {
+  const clean = cleanRef(ref);
+  return (
+    clean === wanted ||
+    shortRef(clean) === shortRef(wanted) ||
+    shortRef(clean) === wanted
+  );
 }
 
 function shortRef(ref: string): string {
@@ -154,6 +173,7 @@ export function drawGraph(ctx: CanvasRenderingContext2D, args: DrawGraphArgs): v
     runByWorktree,
     dirtyByWorktree,
     selectedOid = null,
+    conflict = null,
   } = args;
 
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -187,6 +207,59 @@ export function drawGraph(ctx: CanvasRenderingContext2D, args: DrawGraphArgs): v
       ctx.bezierCurveTo(from.x, midY, to.x, midY, to.x, to.y);
     }
     ctx.stroke();
+  }
+
+  if (conflict) {
+    const columns = new Set<number>();
+    let sourceNode: LayoutNode | undefined;
+    let targetNode: LayoutNode | undefined;
+    for (const node of layout.nodes) {
+      for (const ref of node.refs) {
+        if (refMatches(ref, conflict.sourceRef)) {
+          columns.add(node.col);
+          sourceNode ??= node;
+        }
+        if (refMatches(ref, conflict.targetRef)) {
+          columns.add(node.col);
+          targetNode ??= node;
+        }
+      }
+    }
+    for (const lane of layout.lanes) {
+      if (lane.hidden || lane.column < 0 || !lane.refName) {
+        continue;
+      }
+      if (
+        refMatches(lane.refName, conflict.sourceRef) ||
+        refMatches(lane.refName, conflict.targetRef)
+      ) {
+        columns.add(lane.column);
+      }
+    }
+
+    ctx.save();
+    ctx.setLineDash([6, 4]);
+    ctx.strokeStyle = theme.conflictLaneColor;
+    ctx.lineWidth = 1.5;
+    const topY = metrics.headerHeight + start * metrics.rowHeight;
+    const bottomY = metrics.headerHeight + (end + 1) * metrics.rowHeight;
+    for (const column of columns) {
+      const x = column * metrics.colWidth + metrics.colWidth / 2;
+      ctx.beginPath();
+      ctx.moveTo(x, topY);
+      ctx.lineTo(x, bottomY);
+      ctx.stroke();
+    }
+    if (sourceNode && targetNode) {
+      const from = nodeWorldPosition(sourceNode.row, sourceNode.col, metrics);
+      const to = nodeWorldPosition(targetNode.row, targetNode.col, metrics);
+      ctx.beginPath();
+      ctx.moveTo(from.x, from.y);
+      ctx.lineTo(to.x, to.y);
+      ctx.stroke();
+    }
+    ctx.setLineDash([]);
+    ctx.restore();
   }
 
   ctx.font = theme.font;

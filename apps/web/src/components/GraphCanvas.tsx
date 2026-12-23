@@ -1,9 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { PointerEvent as ReactPointerEvent } from 'react';
 import { useGraphStore, useGraphLayout } from '../store/graphStore';
+import { useMergeStore } from '../store/mergeStore';
 import { useRunsStore } from '../store/runsStore';
 import { useUiStore } from '../store/uiStore';
-import { DEFAULT_GRAPH_THEME, drawGraph, type WorktreeRunInfo } from '../canvas/render';
+import {
+  DEFAULT_GRAPH_THEME,
+  drawGraph,
+  type ConflictHighlight,
+  type WorktreeRunInfo,
+} from '../canvas/render';
 import {
   DEFAULT_METRICS,
   hitTestNode,
@@ -34,6 +40,14 @@ export function GraphCanvas() {
   const loadMore = useGraphStore((state) => state.loadMore);
   const worktrees = useGraphStore((state) => state.worktrees);
   const runs = useRunsStore((state) => state.runs);
+  const gates = useMergeStore((state) => state.gates);
+
+  const conflict = useMemo<ConflictHighlight | null>(() => {
+    const conflicting = gates.find((gate) => gate.state === 'conflict');
+    return conflicting
+      ? { sourceRef: conflicting.source_ref, targetRef: conflicting.target_ref }
+      : null;
+  }, [gates]);
 
   const runByWorktree = useMemo(() => {
     const map: Record<string, WorktreeRunInfo> = {};
@@ -98,8 +112,9 @@ export function GraphCanvas() {
       runByWorktree,
       dirtyByWorktree,
       selectedOid,
+      conflict,
     });
-  }, [layout, viewport, size, runByWorktree, dirtyByWorktree, selectedOid]);
+  }, [layout, viewport, size, runByWorktree, dirtyByWorktree, selectedOid, conflict]);
 
   useEffect(() => {
     const canvas = canvasRef.current;

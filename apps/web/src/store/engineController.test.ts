@@ -7,6 +7,11 @@ import {
 } from './graphStore';
 import { cancelRunsRefreshTimer, resetRunsStore, useRunsStore } from './runsStore';
 import { resetUiStore, subscribeRunStream, useUiStore } from './uiStore';
+import {
+  cancelMergeRefreshTimer,
+  resetMergeStore,
+  useMergeStore,
+} from './mergeStore';
 import type {
   RunStreamEvent,
 } from './uiStore';
@@ -201,6 +206,7 @@ beforeEach(() => {
   resetGraphStore();
   resetRunsStore();
   resetUiStore();
+  resetMergeStore();
 });
 
 afterEach(() => {
@@ -210,6 +216,7 @@ afterEach(() => {
   resetGraphStore();
   resetRunsStore();
   resetUiStore();
+  resetMergeStore();
 });
 
 describe('engineController connection and subscription', () => {
@@ -558,5 +565,42 @@ describe('engineController event flow', () => {
     expect(bridge.subscribeEvents).toHaveBeenCalledWith(10);
 
     unsubscribe();
+  });
+
+  it('invokes the optional onEvents callback with applied events only', async () => {
+    const bridge = new FakeBridge();
+    const platformBridge = bridge as unknown as PlatformBridge;
+    useGraphStore.getState().attachBridge(platformBridge);
+    useRunsStore.getState().attachBridge(platformBridge);
+    useMergeStore.getState().attachBridge(platformBridge);
+    const onEvents = vi.fn((events: EventEnvelope[]) =>
+      useMergeStore.getState().applyEvents(events),
+    );
+    const controller = createEngineController(
+      platformBridge,
+      useGraphStore,
+      useRunsStore,
+      onEvents,
+    );
+    controller.start();
+    bridge.handlers = controller.handlers;
+    bridge.emitHello(10);
+    await useGraphStore.getState().openRepo('/tmp/repo');
+    controller.ensureSubscribed();
+
+    const readyEvent = event(11, 'merge_gate.ready', { gate_id: 'g1' });
+    bridge.emitEvent(readyEvent);
+
+    expect(onEvents).toHaveBeenCalledTimes(1);
+    expect(onEvents).toHaveBeenCalledWith([readyEvent]);
+    expect(useMergeStore.getState().gates[0]).toMatchObject({
+      id: 'g1',
+      state: 'ready',
+    });
+
+    // Duplicate seq is not applied again and must not reach the callback.
+    bridge.emitEvent(readyEvent);
+    expect(onEvents).toHaveBeenCalledTimes(1);
+    cancelMergeRefreshTimer();
   });
 });
