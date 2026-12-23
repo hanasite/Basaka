@@ -85,7 +85,7 @@ Basaka 的切入点：把 git DAG 当作 agent 工作的共享时间线。轨道
 
 ## 7. 待定项
 
-- 技术栈（Tauri + Rust + 前端 vs Electron + TS）
+- 技术栈（已定 Rust 引擎；GUI 壳 Tauri vs GPUI、前端框架待定）
 - v1 是「自主启动 agent」还是「附着到已有会话」，或两者都支持
 - 第一批 adapter 的优先级与 Codex 事件能力实测（v1 已定：CC 完整，Codex 只读验证）
 - 画布渲染方案
@@ -175,6 +175,19 @@ Core（必需）：
 - 所有 hook payload 经 `normalize-hook-payload.ts` 归一化，再由 `hook-precedence.ts` 裁决；`src/shared/agent-status/` 管理状态与子代理投影（`child-work/`）。
 - 按 agent 有三种集成形态：hooks/插件/扩展、ACP（`src/main/acp/acp-dialects/*`，JSON-RPC over stdio）、纯 PTY。
 - 测试靠录制夹具：hook 事件 jsonl、ACP 协议流 jsonl、脚本化假 CLI。
+
+### 9.6 技术栈（已定：Rust）
+选择 Rust 的理由：
+- 内存安全 + 高性能，适合 git DAG 解析、大量 commit 的轨道绘制数据、本地常驻服务；
+- 社区已有大量 Rust 重写项目（如 rust-minecraft 性能提升案例），生态成熟度足够；
+- AI 辅助编码可显著降低 Rust 上手门槛。
+
+拟定分层：
+- **引擎全部用 Rust**，不绑定 GUI，便于将来出 CLI / headless 模式：git 操作、worktree 管理、adapter 事件归一化与裁决、hook 本地服务、会话管理、持久化。
+- **候选 crate**：`gix`（gitoxide）或 `git2` 读 DAG + 调用 `git` CLI 做写操作与 `merge-tree` 预演；`notify` 监听文件与 ref 变化；`portable-pty` 管理 agent 终端；`tokio` 异步运行时；`axum`/`hyper` 做本地 hook HTTP 服务；`rusqlite` 或 JSON 持久化；`serde` 序列化事件标准。
+- **GUI 壳待定**：Tauri 2（Rust 后端 + Web 前端，参考 GitButler；前端用 Svelte 5 或 React/TS，终端用 xterm.js，画布用 Canvas/WebGL）vs GPUI 原生（Zed 框架，GitButler 0.23 已尝试迁移）。倾向 Tauri，因为画布与终端嵌入生态成熟、迭代快。
+
+Cargo workspace 建议：`crates/basaka-core`（事件模型）、`crates/basaka-git`、`crates/basaka-agent`、`crates/basaka-hook`、`src-tauri`、前端目录。
 
 ## 10. 参考
 
