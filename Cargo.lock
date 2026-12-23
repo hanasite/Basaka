@@ -103,6 +103,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "basaka-agent"
+version = "0.1.0"
+dependencies = [
+ "basaka-core",
+ "chrono",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "basaka-core"
 version = "0.1.0"
 dependencies = [

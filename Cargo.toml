@@ -4,6 +4,7 @@ members = [
     "crates/basaka-core",
     "crates/basaka-git",
     "crates/basaka-engine",
+    "crates/basaka-agent",
 ]
 
 [workspace.package]
