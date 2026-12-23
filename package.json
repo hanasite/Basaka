@@ -1,0 +1,12 @@
+{
+  "name": "basaka",
+  "private": true,
+  "scripts": {
+    "web:dev": "pnpm --filter @basaka/web dev",
+    "web:build": "pnpm --filter @basaka/web build",
+    "web:test": "pnpm --filter @basaka/web test",
+    "web:typecheck": "pnpm --filter @basaka/web typecheck",
+    "desktop:dev": "pnpm --filter @basaka/desktop tauri dev",
+    "desktop:build": "pnpm --filter @basaka/desktop tauri build"
+  }
+}
