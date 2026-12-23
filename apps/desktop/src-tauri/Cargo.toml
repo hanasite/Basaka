@@ -1,0 +1,27 @@
+[package]
+name = "basaka-desktop"
+version = "0.1.0"
+edition = "2021"
+description = "Basaka desktop shell (thin Tauri 2 host)"
+authors = ["Basaka contributors"]
+license = "Apache-2.0"
+
+# Own workspace root: this crate is not a member of the repository root
+# workspace and builds with its own Cargo.lock/target.
+[workspace]
+
+[lib]
+name = "basaka_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]

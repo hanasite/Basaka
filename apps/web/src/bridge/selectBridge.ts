@@ -1,5 +1,8 @@
-// Dev/web bridge selection. Task 8 replaces this body with Tauri detection.
+// Bridge selection: Tauri runtime gets the desktop bridge (connection info and
+// folder picker over IPC, data plane still loopback HTTP/WS); a plain browser
+// uses HttpBridge with dev env / hash token fallback.
 
+import { DesktopBridge } from './DesktopBridge';
 import { HttpBridge } from './HttpBridge';
 import type { EngineConnection, PlatformBridge } from './types';
 
@@ -21,6 +24,13 @@ export function resolveDevConnection(): EngineConnection {
   return { baseUrl, token };
 }
 
+function isTauriRuntime(): boolean {
+  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
 export function selectBridge(): PlatformBridge {
+  if (isTauriRuntime()) {
+    return new DesktopBridge();
+  }
   return new HttpBridge(resolveDevConnection());
 }
