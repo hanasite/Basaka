@@ -282,6 +282,98 @@ export interface MergeGateRow {
   failure_message: string | null;
 }
 
+export interface MergeTreeResult {
+  tree_oid: Sha;
+  clean: boolean;
+  conflicts: ConflictFile[];
+}
+
+export interface SnapshotWorktreeState {
+  worktree_id: WorktreeId;
+  head: HeadState;
+  index: IndexState;
+  working: WorkingState;
+}
+
+export interface SnapshotSource {
+  ref: RefName;
+  oid: Sha;
+  worktree?: SnapshotWorktreeState | null;
+}
+
+export interface SnapshotTarget {
+  ref: RefName;
+  oid: Sha;
+  checked_out_in?: WorktreeId | null;
+  index: IndexState;
+  working: WorkingState;
+}
+
+export interface MergeConfig {
+  merge_ff: string | null;
+  autocrlf: string | null;
+}
+
+export interface PreflightSnapshot {
+  captured_at: string;
+  source: SnapshotSource;
+  target: SnapshotTarget;
+  merge_base: Sha;
+  merge_tree: MergeTreeResult;
+  config: MergeConfig;
+  merge_strategy: MergeStrategy;
+}
+
+export interface MergeFailure {
+  error_code: string;
+  message: string;
+}
+
+export interface MergeGate {
+  id: MergeGateId;
+  repo_id: RepoId;
+  source_ref: RefName;
+  source_oid: Sha | null;
+  target_ref: RefName;
+  target_oid: Sha | null;
+  merge_base: Sha | null;
+  strategy: MergeStrategy;
+  snapshot: PreflightSnapshot | null;
+  state: MergeGateState;
+  created_at: string;
+  updated_at: string;
+  approved_by: string | null;
+  result_oid: Sha | null;
+  failure: MergeFailure | null;
+}
+
+export type DiffLineKind = 'ctx' | 'add' | 'del';
+
+export interface DiffLine {
+  kind: DiffLineKind;
+  old_no: number | null;
+  new_no: number | null;
+  text: string;
+}
+
+export interface Hunk {
+  header: string;
+  old_start: number;
+  old_lines: number;
+  new_start: number;
+  new_lines: number;
+  lines: DiffLine[];
+}
+
+export interface FileDiff {
+  path: string;
+  old_path?: string | null;
+  binary: boolean;
+  hunks: Hunk[];
+}
+
+export type DiffScope = 'staged' | 'unstaged' | 'all';
+
 // ---------------------------------------------------------------------------
 // Events
 // ---------------------------------------------------------------------------

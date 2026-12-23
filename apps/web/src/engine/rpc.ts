@@ -6,11 +6,15 @@ import type {
   AttachResult,
   ClearLaneDisplayResult,
   Conversation,
+  DiffScope,
+  FileDiff,
   GraphPage,
   Lane,
   LaneDisplayConfig,
   MemoryApplyResult,
   MemoryChanges,
+  MergeGate,
+  MergeStrategy,
   OpenRepoResult,
   ProfileSummary,
   RemoveWorktreeResult,
@@ -216,4 +220,115 @@ export async function archiveConversation(
 
 export async function scanRepo(bridge: PlatformBridge): Promise<ScanReport> {
   return bridge.rpc<ScanReport>('repo.scan', {});
+}
+
+export interface DiffBranchInput {
+  branch: string;
+  base?: string;
+}
+
+export interface DiffCommitInput {
+  oid: string;
+}
+
+export interface DiffWorktreeInput {
+  worktree_id: string;
+  scope: DiffScope;
+}
+
+export async function diffBranch(
+  bridge: PlatformBridge,
+  input: DiffBranchInput,
+): Promise<FileDiff[]> {
+  const params: Record<string, unknown> = { branch: input.branch };
+  if (input.base !== undefined) {
+    params.base = input.base;
+  }
+  return bridge.rpc<FileDiff[]>('diff.branch', params);
+}
+
+export async function diffCommit(
+  bridge: PlatformBridge,
+  input: DiffCommitInput,
+): Promise<FileDiff[]> {
+  return bridge.rpc<FileDiff[]>('diff.commit', { oid: input.oid });
+}
+
+export async function diffWorktree(
+  bridge: PlatformBridge,
+  input: DiffWorktreeInput,
+): Promise<FileDiff[]> {
+  return bridge.rpc<FileDiff[]>('diff.worktree', {
+    worktree_id: input.worktree_id,
+    scope: input.scope,
+  });
+}
+
+export interface MergePreflightNewInput {
+  source_ref: string;
+  target_ref: string;
+  strategy: MergeStrategy;
+}
+
+export async function mergeList(bridge: PlatformBridge): Promise<MergeGate[]> {
+  return bridge.rpc<MergeGate[]>('merge.list', {});
+}
+
+export async function mergeGet(
+  bridge: PlatformBridge,
+  gate_id: string,
+): Promise<MergeGate | null> {
+  return bridge.rpc<MergeGate | null>('merge.get', { gate_id });
+}
+
+export async function mergePreflightNew(
+  bridge: PlatformBridge,
+  input: MergePreflightNewInput,
+): Promise<MergeGate> {
+  return bridge.rpc<MergeGate>('merge.preflight', {
+    source_ref: input.source_ref,
+    target_ref: input.target_ref,
+    strategy: input.strategy,
+  });
+}
+
+export async function mergePreflight(
+  bridge: PlatformBridge,
+  gate_id: string,
+): Promise<MergeGate> {
+  return bridge.rpc<MergeGate>('merge.preflight', { gate_id });
+}
+
+export async function mergeApprove(
+  bridge: PlatformBridge,
+  gate_id: string,
+  approved_by = 'human',
+): Promise<MergeGate> {
+  return bridge.rpc<MergeGate>('merge.approve', { gate_id, approved_by });
+}
+
+export async function mergeExecute(
+  bridge: PlatformBridge,
+  gate_id: string,
+): Promise<MergeGate> {
+  return bridge.rpc<MergeGate>('merge.execute', { gate_id });
+}
+
+export async function mergeCancel(
+  bridge: PlatformBridge,
+  gate_id: string,
+): Promise<MergeGate> {
+  return bridge.rpc<MergeGate>('merge.cancel', { gate_id });
+}
+
+export async function mergeReject(
+  bridge: PlatformBridge,
+  gate_id: string,
+  reason?: string,
+): Promise<MergeGate> {
+  const params: Record<string, unknown> = { gate_id };
+  if (reason !== undefined) {
+    params.reason = reason;
+  }
+  return bridge.rpc<MergeGate>('merge.reject', params);
 }
