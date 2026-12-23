@@ -201,6 +201,7 @@ mod tests {
         HookWiring {
             command: command.to_string(),
             env,
+            shim_dir: None,
         }
     }
 
@@ -458,6 +459,65 @@ mod tests {
         let provider_debug = format!("{provider_env:?}");
         assert!(!provider_debug.contains(PROVIDER_TOKEN));
         assert!(provider_debug.contains("ANTHROPIC_AUTH_TOKEN"));
+    }
+
+    #[test]
+    fn build_launch_prepends_hook_shim_dir_to_child_path() {
+        let temp = TempDir::new("shimpath");
+        let user_settings = write_fake_user_settings(temp.path());
+        let adapter = adapter(&user_settings);
+        let session_id = Uuid::new_v4().to_string();
+        let shim_dir = temp.path().join("my tools");
+        let mut wiring = hook_wiring("basaka-hook hook-forward");
+        wiring.shim_dir = Some(shim_dir.clone());
+        let ctx = context(temp.path(), None, Some(&session_id), Some(wiring));
+        let plan = adapter.build_launch(&profile(), &ctx).unwrap();
+
+        let path_key = plan
+            .env
+            .keys()
+            .find(|key| key.eq_ignore_ascii_case("PATH"))
+            .expect("child PATH is set");
+        let child_path = plan.env.get(path_key).unwrap();
+        let prefix = format!(
+            "{}{}",
+            shim_dir.display(),
+            if cfg!(windows) { ';' } else { ':' }
+        );
+        assert!(child_path.starts_with(&prefix), "child PATH: {child_path}");
+        let host_path = std::env::var_os("PATH")
+            .map(|value| value.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if !host_path.is_empty() {
+            assert!(child_path.ends_with(&host_path));
+        }
+
+        // Without a shim dir the child PATH is left untouched.
+        let ctx_no_shim = context(
+            temp.path(),
+            None,
+            Some(&session_id),
+            Some(hook_wiring("basaka-hook hook-forward")),
+        );
+        let plan_no_shim = adapter.build_launch(&profile(), &ctx_no_shim).unwrap();
+        assert!(!plan_no_shim
+            .env
+            .keys()
+            .any(|key| key.eq_ignore_ascii_case("PATH")));
+
+        // A shim dir containing the PATH separator is rejected without leaking secrets.
+        let bad_dir = if cfg!(windows) {
+            PathBuf::from("bad;dir")
+        } else {
+            PathBuf::from("bad:dir")
+        };
+        let mut bad = hook_wiring("basaka-hook hook-forward");
+        bad.shim_dir = Some(bad_dir);
+        let ctx_bad = context(temp.path(), None, Some(&session_id), Some(bad));
+        let err = adapter.build_launch(&profile(), &ctx_bad).unwrap_err();
+        let message = err.to_string();
+        assert!(!message.contains(HOOK_TOKEN));
+        assert!(!message.contains(PROVIDER_TOKEN));
     }
 
     #[test]

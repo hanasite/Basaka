@@ -800,13 +800,17 @@ impl RunManager {
         let hook_url = self.hook_base_url();
         let hook_wiring = match hook_url.as_deref() {
             Some(url) if capabilities.hooks => {
-                let command =
-                    crate::hooks::resolve_hook_command(self.inner.config.hook_command.as_deref())?;
-                validate_hook_command(&command)?;
+                let launch =
+                    crate::hooks::resolve_hook_launch(self.inner.config.hook_command.as_deref())?;
+                validate_hook_command(&launch.command)?;
                 let mut env = BTreeMap::new();
                 env.insert(HOOK_URL_ENV.to_string(), url.to_string());
                 env.insert(HOOK_TOKEN_ENV.to_string(), token.clone());
-                Some(HookWiring { command, env })
+                Some(HookWiring {
+                    command: launch.command,
+                    env,
+                    shim_dir: launch.shim_dir,
+                })
             }
             _ => None,
         };

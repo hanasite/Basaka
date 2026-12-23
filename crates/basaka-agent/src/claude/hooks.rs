@@ -486,6 +486,7 @@ mod tests {
         HookWiring {
             command: "basaka-hook hook-forward".into(),
             env,
+            shim_dir: None,
         }
     }
 

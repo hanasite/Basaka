@@ -107,10 +107,16 @@ impl fmt::Debug for LaunchPlan {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct HookWiring {
-    /// Command line the agent runs for each hooked event.
+    /// Command line the agent runs for each hooked event. A bare command name
+    /// (e.g. `basaka-hook hook-forward`) resolved through the child `PATH`.
     pub command: String,
     /// Environment variables that command expects (e.g. URL and run token).
     pub env: BTreeMap<String, String>,
+    /// Directory containing the shim executable. When present the launch plan
+    /// prepends it to the child `PATH` so the bare command resolves in any
+    /// shell without path quoting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shim_dir: Option<PathBuf>,
 }
 
 impl fmt::Debug for HookWiring {
@@ -118,6 +124,7 @@ impl fmt::Debug for HookWiring {
         f.debug_struct("HookWiring")
             .field("command", &self.command)
             .field("env", &redacted_env(&self.env))
+            .field("shim_dir", &self.shim_dir)
             .finish()
     }
 }
@@ -285,6 +292,7 @@ mod tests {
         let hook = HookWiring {
             command: "basaka-hook hook-forward".into(),
             env: hook_env,
+            shim_dir: None,
         };
         let plan = adapter
             .build_launch(&profile(), &context(Some("sess-42"), Some(hook)))
@@ -325,6 +333,7 @@ mod tests {
             Some(HookWiring {
                 command: "basaka-hook".into(),
                 env: hook_env,
+                shim_dir: None,
             }),
         );
         let value = serde_json::to_value(&ctx).unwrap();
@@ -386,6 +395,7 @@ mod tests {
         let wiring = HookWiring {
             command: "basaka-hook hook-forward".into(),
             env: hook_env,
+            shim_dir: None,
         };
         let debug = format!("{wiring:?}");
         assert!(!debug.contains("hook-secret"));

@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use basaka_agent::claude::validate_hook_command;
+use basaka_core::error::BasakaError;
 use basaka_core::Result;
 
 /// Environment variable selecting the `basaka-hook` executable.
@@ -60,37 +61,45 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Build the hook command string for an executable path.
+/// Resolved hook invocation: the bare command written into hook settings and
+/// the directory prepended to the child `PATH` so it resolves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookLaunch {
+    pub command: String,
+    pub shim_dir: Option<PathBuf>,
+}
+
+/// Build the hook command string for a shim executable path.
 ///
-/// The command contains no double quotes because Claude Code may execute hook
-/// commands through PowerShell on Windows (probe sec. 4.2). Windows paths are
-/// normalized to forward slashes so the command also works when Claude Code
-/// runs hooks through a POSIX shell (Git Bash/MSYS), which treats backslashes
-/// as escape characters.
-/// [pending verification] paths containing spaces use plain single quotes on
-/// Windows and POSIX single quotes elsewhere; paths containing single quotes
-/// are escaped for PowerShell and remain unverified under POSIX shells.
+/// Only the executable's file name is used (e.g. `basaka-hook.exe hook-forward`):
+/// the launch plan prepends the executable's directory to the child `PATH`, so
+/// the command needs no shell-specific path quoting under PowerShell (the
+/// Windows hook shell) or POSIX shells, and paths containing spaces are safe.
 pub fn hook_command_for(program: &Path) -> Result<String> {
-    let raw_owned = program.to_string_lossy().into_owned();
-    #[cfg(windows)]
-    let raw = raw_owned.replace('\\', "/");
-    #[cfg(not(windows))]
-    let raw = raw_owned;
-    let raw = raw.as_str();
-    let command = if raw.contains(char::is_whitespace) {
-        #[cfg(windows)]
-        {
-            format!("'{}' {HOOK_SHIM_SUBCOMMAND}", raw.replace('\'', "''"))
-        }
-        #[cfg(not(windows))]
-        {
-            format!("'{}' {HOOK_SHIM_SUBCOMMAND}", raw.replace('\'', "'\\''"))
-        }
-    } else {
-        format!("{raw} {HOOK_SHIM_SUBCOMMAND}")
-    };
+    let name = program
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "basaka-hook".to_string());
+    if name.contains(char::is_whitespace) {
+        return Err(BasakaError::Internal(
+            "hook shim file name must not contain whitespace".into(),
+        ));
+    }
+    let command = format!("{name} {HOOK_SHIM_SUBCOMMAND}");
     validate_hook_command(&command)?;
     Ok(command)
+}
+
+/// Directory to prepend to the child `PATH` so `program` resolves as a bare
+/// command. Returns `None` when the program has no parent directory.
+pub fn hook_shim_dir_for(program: &Path) -> Option<PathBuf> {
+    let parent = program.parent().filter(|dir| !dir.as_os_str().is_empty())?;
+    Some(if parent.is_absolute() {
+        parent.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(parent)
+    })
 }
 
 fn default_hook_program() -> PathBuf {
@@ -118,12 +127,23 @@ fn default_hook_program() -> PathBuf {
 /// `explicit_override` wins (used by tests and embedders), then
 /// `BASAKA_HOOK_BIN`, then a sibling `basaka-hook` binary next to the current
 /// executable, then a bare `basaka-hook` looked up on PATH.
-pub fn resolve_hook_command(explicit_override: Option<&str>) -> Result<String> {
+pub fn resolve_hook_launch(explicit_override: Option<&str>) -> Result<HookLaunch> {
     if let Some(command) = explicit_override {
         validate_hook_command(command)?;
-        return Ok(command.to_string());
+        return Ok(HookLaunch {
+            command: command.to_string(),
+            shim_dir: None,
+        });
     }
-    hook_command_for(&default_hook_program())
+    let program = default_hook_program();
+    let command = hook_command_for(&program)?;
+    let shim_dir = hook_shim_dir_for(&program);
+    Ok(HookLaunch { command, shim_dir })
+}
+
+/// Resolve and validate the hook command used for launch.
+pub fn resolve_hook_command(explicit_override: Option<&str>) -> Result<String> {
+    Ok(resolve_hook_launch(explicit_override)?.command)
 }
 
 struct HttpUrl {
@@ -362,30 +382,65 @@ mod tests {
     }
 
     #[test]
-    fn hook_command_is_validated_and_never_quotes_with_double_quotes() {
-        let command = hook_command_for(Path::new("/opt/basaka/basaka-hook")).unwrap();
-        assert_eq!(command, "/opt/basaka/basaka-hook hook-forward");
+    fn hook_command_is_bare_name_and_shim_dir_resolves_parent() {
+        let base = std::env::current_dir().unwrap();
+        let program = base.join("opt").join("basaka").join("basaka-hook");
+        let command = hook_command_for(&program).unwrap();
+        assert_eq!(command, "basaka-hook hook-forward");
         assert!(!command.contains('"'));
+        assert_eq!(
+            hook_shim_dir_for(&program),
+            Some(base.join("opt").join("basaka"))
+        );
 
-        let spaced = hook_command_for(Path::new("/opt/my tools/basaka-hook")).unwrap();
-        assert!(!spaced.contains('"'));
-        assert!(spaced.contains("hook-forward"));
-        assert!(validate_hook_command(&spaced).is_ok());
+        let spaced = base.join("opt").join("my tools").join("basaka-hook");
+        assert_eq!(
+            hook_command_for(&spaced).unwrap(),
+            "basaka-hook hook-forward"
+        );
+        assert_eq!(
+            hook_shim_dir_for(&spaced),
+            Some(base.join("opt").join("my tools"))
+        );
+
+        // Bare names have no parent directory to prepend.
+        assert_eq!(hook_shim_dir_for(Path::new("basaka-hook")), None);
+
+        // A relative program dir resolves against the current directory.
+        let relative = Path::new("tools/basaka-hook");
+        assert_eq!(
+            hook_shim_dir_for(relative),
+            Some(std::env::current_dir().unwrap().join("tools"))
+        );
 
         let explicit = resolve_hook_command(Some("basaka-hook hook-forward")).unwrap();
         assert_eq!(explicit, "basaka-hook hook-forward");
+        let launch = resolve_hook_launch(Some("basaka-hook hook-forward")).unwrap();
+        assert_eq!(launch.shim_dir, None);
         assert!(resolve_hook_command(Some("\"bad\" command")).is_err());
+
+        let spaced_name = base.join("opt").join("tools").join("basaka hook");
+        assert!(hook_command_for(&spaced_name).is_err());
     }
 
     #[cfg(windows)]
     #[test]
-    fn hook_command_normalizes_windows_path_separators() {
-        let command = hook_command_for(Path::new(r"C:\tools\basaka-hook.exe")).unwrap();
-        assert_eq!(command, "C:/tools/basaka-hook.exe hook-forward");
-        let spaced = hook_command_for(Path::new(r"C:\my tools\basaka-hook.exe")).unwrap();
-        assert_eq!(spaced, "'C:/my tools/basaka-hook.exe' hook-forward");
-        assert!(!spaced.starts_with('&'));
-        assert!(!spaced.contains('\\'));
+    fn hook_command_uses_bare_windows_file_name() {
+        let program = Path::new(r"C:\tools\basaka-hook.exe");
+        let command = hook_command_for(program).unwrap();
+        assert_eq!(command, "basaka-hook.exe hook-forward");
+        assert_eq!(hook_shim_dir_for(program), Some(PathBuf::from(r"C:\tools")));
+
+        let spaced = Path::new(r"C:\my tools\basaka-hook.exe");
+        assert_eq!(
+            hook_command_for(spaced).unwrap(),
+            "basaka-hook.exe hook-forward"
+        );
+        assert_eq!(
+            hook_shim_dir_for(spaced),
+            Some(PathBuf::from(r"C:\my tools"))
+        );
+        assert!(!hook_command_for(spaced).unwrap().contains('\\'));
     }
 
     #[test]

@@ -244,6 +244,49 @@ pub fn ensure_trust_seed(config_dir: &Path, worktree_path: &Path) -> Result<(), 
     Ok(())
 }
 
+/// PATH separator for the current platform.
+const PATH_SEPARATOR: char = if cfg!(windows) { ';' } else { ':' };
+
+/// Host PATH variable name, preserving the platform's casing (Windows uses
+/// `Path` in environments; Rust env lookups are case-insensitive but
+/// `Command::env` keys are passed through).
+fn host_path_key() -> String {
+    std::env::vars_os()
+        .map(|(key, _)| key)
+        .find(|key| key.to_string_lossy().eq_ignore_ascii_case("PATH"))
+        .map(|key| key.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "PATH".to_string())
+}
+
+/// Prepends `dir` to the child `PATH` in `env`, keeping any existing entry
+/// (from `env` or the host environment) after it.
+fn prepend_child_path(env: &mut BTreeMap<String, String>, dir: &Path) -> Result<(), BasakaError> {
+    let dir_text = dir.to_string_lossy();
+    if dir_text.is_empty() || dir_text.contains(PATH_SEPARATOR) {
+        return Err(BasakaError::Internal(format!(
+            "hook shim directory cannot be added to PATH: {}",
+            dir.display()
+        )));
+    }
+    let key = env
+        .keys()
+        .find(|key| key.eq_ignore_ascii_case("PATH"))
+        .cloned()
+        .unwrap_or_else(host_path_key);
+    let existing = env
+        .get(&key)
+        .cloned()
+        .or_else(|| std::env::var_os(&key).map(|value| value.to_string_lossy().into_owned()))
+        .unwrap_or_default();
+    let value = if existing.is_empty() {
+        dir_text.into_owned()
+    } else {
+        format!("{dir_text}{PATH_SEPARATOR}{existing}")
+    };
+    env.insert(key, value);
+    Ok(())
+}
+
 fn effective_session_args(ctx: &LaunchContext) -> Result<(Vec<String>, String), BasakaError> {
     if let Some(resume) = &ctx.resume_session_id {
         if resume.trim().is_empty() {
@@ -356,6 +399,9 @@ pub(crate) fn build_claude_launch(
         "CLAUDE_CONFIG_DIR".to_string(),
         ctx.config_dir.to_string_lossy().into_owned(),
     );
+    if let Some(shim_dir) = ctx.hook.as_ref().and_then(|hook| hook.shim_dir.as_deref()) {
+        prepend_child_path(&mut env, shim_dir)?;
+    }
 
     Ok(LaunchPlan {
         program,

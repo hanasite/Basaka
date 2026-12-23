@@ -65,9 +65,16 @@
     基线条目更新为当前哈希。仅接受当前待审列表中的相对路径（拒绝绝对路径、`..`、
     反斜杠等）。shared 模式无待审变更，apply 返回业务错误。
 - **Hook 命令路径**
-  - Windows 上 `hook_command_for` 把路径分隔符规范化为 `/`：实测在 Git Bash/MSYS
-    环境（`SHELL=/usr/bin/bash`）下 Claude Code 会用 POSIX shell 执行 hook，反斜杠
-    会被当转义符导致路径失效；正斜杠路径在 PowerShell 与 POSIX shell 下都可用。
+  - hook 设置里只写 shim 的裸文件名（`basaka-hook hook-forward`；Windows
+    `basaka-hook.exe hook-forward`），shim 所在目录通过 `HookWiring.shim_dir`
+    由 adapter 在 `LaunchPlan.env` 中 prepend 到子进程 `PATH`。命令行不含路径、
+    无需任何 shell 引号，PowerShell 与 POSIX shell 行为一致，含空格/单引号路径
+    天然安全。
+  - `BASAKA_HOOK_BIN` 为相对路径时按引擎 cwd 解析为绝对目录再 prepend；裸名
+    （无父目录）或显式 `RunManagerConfig.hook_command` 覆盖不注入 PATH，调用方
+    自备 PATH/写法。
+  - shim 文件名含空白时拒绝启动该 run（无法无引号表达）；目录含 `PATH` 分隔符
+    时返回 INTERNAL 错误。
 - **Service / CLI**
   - v0.1 本地服务保持 loopback TCP HTTP（`127.0.0.1`，bearer token，Host/Origin 校验）；
     命名管道/Unix socket 未实现。
@@ -107,8 +114,9 @@
 - Windows 进程树终止未使用 Job Object（`taskkill /T /F` + 直接 kill 兜底）；
   root 已退出后 `taskkill` 无法遍历其子进程的窗口是否由 ConPTY/portable-pty
   清理兜底，需要 Job Object 加强保证。
-- hook 命令路径含空格时使用普通单引号（`'C:/.../basaka-hook.exe' hook-forward`，
-  PowerShell 与 POSIX shell 通用）；路径自身含单引号时的跨 shell 转义未实测。
+- 裸命令名经 `PATH` 解析：2026-12-24 最终修复波后两种宿主环境均复测通过——
+  默认 Git Bash（`SHELL=/usr/bin/bash`）与 `SHELL` 未设置（Windows 默认
+  PowerShell hook 路径）；hook 不再出现在命令行里，也不依赖 shell 引号。
 - `CLAUDE_PROJECT_DIR` 在子目录启动时的取值；hook 的 JSON stdout 决策协议；
   `async`/`timeout`/`shell` 字段。
 - `--settings` 与用户级 `CLAUDE_CONFIG_DIR/settings.json` 的精确冲突优先级、
