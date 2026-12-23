@@ -39,6 +39,8 @@ name = "basaka-git"
 version = "0.1.0"
 dependencies = [
  "basaka-core",
+ "chrono",
+ "serde",
 ]
 
 [[package]]

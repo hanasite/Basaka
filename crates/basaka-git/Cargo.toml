@@ -7,3 +7,5 @@ license.workspace = true
 
 [dependencies]
 basaka-core = { path = "../basaka-core" }
+chrono = { workspace = true }
+serde = { workspace = true }
