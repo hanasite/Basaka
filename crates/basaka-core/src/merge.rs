@@ -38,6 +38,9 @@ impl MergeGateState {
     /// - `Conflict`/`Stale` may start a new `Preflight` on the same gate.
     /// - `Approved -> Ready` when re-validation finds the target worktree dirty
     ///   (GIT_ENGINE_SPEC 6.4: reject and return to `Ready`).
+    /// - `Merging -> Stale` when the `update-ref` CAS fails because the target
+    ///   ref moved (GIT_ENGINE_SPEC 6.4); `Merging -> Failed` remains for
+    ///   worktree-merge execution failures.
     /// - `Recovered -> Merged` because crash recovery may discover the target
     ///   ref already carries the expected new oid (Task 5 recovery rules).
     pub fn can_transition(from: Self, to: Self) -> bool {
@@ -50,7 +53,7 @@ impl MergeGateState {
                 | (Stale, Preflight | Cancelled | Rejected)
                 | (Ready, Approved | Stale | Preflight | Cancelled | Rejected)
                 | (Approved, Merging | Stale | Ready | Cancelled | Rejected)
-                | (Merging, Merged | Failed | Recovered)
+                | (Merging, Merged | Failed | Stale | Recovered)
                 | (Recovered, Ready | Failed | Stale | Merged)
         )
     }
@@ -151,18 +154,19 @@ pub struct MergeFailure {
 
 /// Merge request record per DOMAIN_MODEL 2.8.
 ///
-/// `snapshot` is `None` while the gate is `Draft` (before the first preflight
-/// captures one), matching the `Draft -> Preflight` lifecycle.
+/// `snapshot`, `source_oid`, `target_oid` and `merge_base` are unset (`None`)
+/// while the gate is `Draft`; the first preflight captures them together,
+/// matching the `Draft -> Preflight` lifecycle.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct MergeGate {
     pub id: MergeGateId,
     pub repo_id: RepoId,
     pub source_ref: RefName,
-    pub source_oid: Sha,
+    pub source_oid: Option<Sha>,
     pub target_ref: RefName,
-    pub target_oid: Sha,
-    pub merge_base: Sha,
+    pub target_oid: Option<Sha>,
+    pub merge_base: Option<Sha>,
     pub strategy: MergeStrategy,
     pub snapshot: Option<PreflightSnapshot>,
     pub state: MergeGateState,
@@ -211,6 +215,7 @@ mod tests {
             (Approved, Rejected),
             (Merging, Merged),
             (Merging, Failed),
+            (Merging, Stale),
             (Merging, Recovered),
             (Recovered, Ready),
             (Recovered, Failed),
@@ -244,7 +249,6 @@ mod tests {
             (Approved, Merged),
             (Merging, Ready),
             (Merging, Approved),
-            (Merging, Stale),
             (Merged, Ready),
             (Merged, Preflight),
             (Failed, Ready),
@@ -367,15 +371,15 @@ mod tests {
     }
 
     #[test]
-    fn merge_gate_round_trip() {
+    fn merge_gate_draft_round_trip_with_unset_preflight_fields() {
         let gate = MergeGate {
             id: "g1".into(),
             repo_id: "r1".into(),
             source_ref: "refs/heads/feat".into(),
-            source_oid: "1111111".into(),
+            source_oid: None,
             target_ref: "refs/heads/main".into(),
-            target_oid: "2222222".into(),
-            merge_base: "3333333".into(),
+            target_oid: None,
+            merge_base: None,
             strategy: MergeStrategy::Squash,
             snapshot: None,
             state: MergeGateState::Draft,
@@ -388,9 +392,47 @@ mod tests {
         let json = serde_json::to_string(&gate).unwrap();
         let back: MergeGate = serde_json::from_str(&json).unwrap();
         assert_eq!(back, gate);
-        assert_eq!(
-            serde_json::to_value(&gate).unwrap()["state"],
-            serde_json::json!("draft")
-        );
+        let value = serde_json::to_value(&gate).unwrap();
+        assert_eq!(value["state"], serde_json::json!("draft"));
+        assert_eq!(value["source_oid"], serde_json::Value::Null);
+        assert_eq!(value["target_oid"], serde_json::Value::Null);
+        assert_eq!(value["merge_base"], serde_json::Value::Null);
+        assert_eq!(value["snapshot"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn merge_gate_preflighted_round_trip_with_oids() {
+        let gate = MergeGate {
+            id: "g2".into(),
+            repo_id: "r1".into(),
+            source_ref: "refs/heads/feat".into(),
+            source_oid: Some("1111111".into()),
+            target_ref: "refs/heads/main".into(),
+            target_oid: Some("2222222".into()),
+            merge_base: Some("3333333".into()),
+            strategy: MergeStrategy::FastForward,
+            snapshot: None,
+            state: MergeGateState::Ready,
+            created_at: ts(),
+            updated_at: ts(),
+            approved_by: None,
+            result_oid: None,
+            failure: None,
+        };
+        let value = serde_json::to_value(&gate).unwrap();
+        assert_eq!(value["source_oid"], "1111111");
+        assert_eq!(value["target_oid"], "2222222");
+        assert_eq!(value["merge_base"], "3333333");
+        let back: MergeGate = serde_json::from_value(value).unwrap();
+        assert_eq!(back, gate);
+    }
+
+    #[test]
+    fn merging_allows_stale_on_cas_conflict_and_failed_for_worktree_merge() {
+        use MergeGateState::*;
+        assert!(MergeGateState::can_transition(Merging, Stale));
+        assert!(MergeGateState::can_transition(Merging, Failed));
+        assert!(MergeGateState::can_transition(Merging, Merged));
+        assert!(MergeGateState::can_transition(Merging, Recovered));
     }
 }
