@@ -1,0 +1,28 @@
+{
+  "parentUuid": null,
+  "isSidechain": false,
+  "promptId": "601611ac-172b-476b-9fca-df4b775668a3",
+  "type": "user",
+  "message": {
+    "role": "user",
+    "content": "Use the Write tool to create hello.txt containing exactly: hi. Then reply DONE."
+  },
+  "uuid": "b2f082f9-a7c7-42ab-b773-d1d51b9d4a79",
+  "timestamp": "2026-12-23T14:12:46.753Z",
+  "permissionMode": "acceptEdits",
+  "promptSource": "sdk",
+  "sentAtMs": 1798035166705,
+  "rowSource": "local",
+  "turnOrigin": "sdk",
+  "turnPromptId": "601611ac-172b-476b-9fca-df4b775668a3",
+  "turnPosition": {
+    "promptIndex": 0,
+    "turnIndex": 1
+  },
+  "userType": "external",
+  "entrypoint": "sdk-cli",
+  "cwd": "C:\\Users\\<user>\\AppData\\Local\\Temp\\basaka-probe-work\\repo1",
+  "sessionId": "e49465a1-2e15-4212-a0de-b621e8ac8158",
+  "version": "2.1.357",
+  "gitBranch": "main"
+}

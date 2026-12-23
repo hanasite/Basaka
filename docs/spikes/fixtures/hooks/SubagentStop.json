@@ -1,0 +1,22 @@
+{
+  "session_id": "fa89895e-35a6-45ad-8436-efe8bd8d9f72",
+  "transcript_path": "C:\\Users\\<user>\\AppData\\Local\\Temp\\basaka-probe-work\\cfg-hooks\\projects\\C--Users-<user>-AppData-Local-Temp-basaka-probe-work-repo1\\fa89895e-35a6-45ad-8436-efe8bd8d9f72.jsonl",
+  "cwd": "C:\\Users\\<user>\\AppData\\Local\\Temp\\basaka-probe-work\\repo1",
+  "prompt_id": "f132d708-2bc7-470a-b3ab-5b7f6ce5d8ba",
+  "permission_mode": "default",
+  "agent_id": "adb464d7e80dd5736",
+  "agent_type": "general-purpose",
+  "effort": {
+    "level": "medium"
+  },
+  "model": "claude-haiku-5-5",
+  "context_window": {
+    "context_window_size": 1000000
+  },
+  "hook_event_name": "SubagentStop",
+  "stop_hook_active": false,
+  "agent_transcript_path": "C:\\Users\\<user>\\AppData\\Local\\Temp\\basaka-probe-work\\cfg-hooks\\projects\\C--Users-<user>-AppData-Local-Temp-basaka-probe-work-repo1\\fa89895e-35a6-45ad-8436-efe8bd8d9f72\\subagents\\agent-adb464d7e80dd5736.jsonl",
+  "last_assistant_message": "SUB",
+  "background_tasks": [],
+  "session_crons": []
+}

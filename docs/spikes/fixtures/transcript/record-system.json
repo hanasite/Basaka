@@ -1,0 +1,29 @@
+{
+  "parentUuid": "9667969d-c1c7-49c9-9f74-6ee04140c0aa",
+  "isSidechain": false,
+  "type": "system",
+  "subtype": "stop_hook_summary",
+  "hookCount": 1,
+  "hookInfos": [
+    {
+      "command": "C:/Users/<user>/AppData/Local/Programs/Python/Python311/python.exe C:/Users/<user>/AppData/Local/Temp/basaka-probe-work/hooks/hook_recorder.py Stop probe 0",
+      "durationMs": 308
+    }
+  ],
+  "hookErrors": [],
+  "failedHookErrorIndexes": [],
+  "hookAdditionalContext": [],
+  "preventedContinuation": false,
+  "stopReason": "",
+  "hasOutput": false,
+  "level": "suggestion",
+  "timestamp": "2026-12-23T14:12:49.414Z",
+  "uuid": "8b9ac577-99f4-423d-9649-873e47eebf62",
+  "toolUseID": "5f976002-66ab-403c-9667-c4a70aea60a7",
+  "userType": "external",
+  "entrypoint": "sdk-cli",
+  "cwd": "C:\\Users\\<user>\\AppData\\Local\\Temp\\basaka-probe-work\\repo1",
+  "sessionId": "e49465a1-2e15-4212-a0de-b621e8ac8158",
+  "version": "2.1.357",
+  "gitBranch": "main"
+}

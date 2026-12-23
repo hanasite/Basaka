@@ -1,0 +1,21 @@
+{
+  "session_id": "b181c476-07d8-4a79-9573-4199c7a7c43b",
+  "transcript_path": "C:\\Users\\<user>\\AppData\\Local\\Temp\\basaka-probe-work\\cfg-hooks\\projects\\C--Users-<user>-AppData-Local-Temp-basaka-probe-work-repo1\\b181c476-07d8-4a79-9573-4199c7a7c43b.jsonl",
+  "cwd": "C:\\Users\\<user>\\AppData\\Local\\Temp\\basaka-probe-work\\repo1",
+  "prompt_id": "cf3ec0f6-4a93-4b86-951d-56c0efe969db",
+  "permission_mode": "default",
+  "effort": {
+    "level": "medium"
+  },
+  "model": "claude-haiku-5-5",
+  "context_window": {
+    "context_window_size": 1000000
+  },
+  "hook_event_name": "PreToolUse",
+  "tool_name": "PowerShell",
+  "tool_input": {
+    "command": "definitely_not_a_cmd_xyz",
+    "description": "Run the exact requested command"
+  },
+  "tool_use_id": "call_00_ypamdj8TC51bfIUn8UCs8945"
+}

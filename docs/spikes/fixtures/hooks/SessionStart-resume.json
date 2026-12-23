@@ -1,0 +1,11 @@
+{
+  "session_id": "cb7fc384-58f0-47a3-8b0b-db6c122832a3",
+  "transcript_path": "C:\\Users\\<user>\\AppData\\Local\\Temp\\basaka-probe-work\\cfg-hooks\\projects\\C--Users-<user>-AppData-Local-Temp-basaka-probe-work-repo1\\cb7fc384-58f0-47a3-8b0b-db6c122832a3.jsonl",
+  "cwd": "C:\\Users\\<user>\\AppData\\Local\\Temp\\basaka-probe-work\\repo1",
+  "hook_event_name": "SessionStart",
+  "source": "resume",
+  "seconds_since_last_response": 372,
+  "context_tokens": 15434,
+  "prompt_cache_likely_expired": true,
+  "estimated_cache_write_usd": 0.0019
+}

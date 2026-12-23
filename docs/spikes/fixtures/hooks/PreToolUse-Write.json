@@ -1,0 +1,21 @@
+{
+  "session_id": "e49465a1-2e15-4212-a0de-b621e8ac8158",
+  "transcript_path": "C:\\Users\\<user>\\AppData\\Local\\Temp\\basaka-probe-work\\cfg-hooks\\projects\\C--Users-<user>-AppData-Local-Temp-basaka-probe-work-repo1\\e49465a1-2e15-4212-a0de-b621e8ac8158.jsonl",
+  "cwd": "C:\\Users\\<user>\\AppData\\Local\\Temp\\basaka-probe-work\\repo1",
+  "prompt_id": "601611ac-172b-476b-9fca-df4b775668a3",
+  "permission_mode": "acceptEdits",
+  "effort": {
+    "level": "medium"
+  },
+  "model": "claude-haiku-5-5",
+  "context_window": {
+    "context_window_size": 1000000
+  },
+  "hook_event_name": "PreToolUse",
+  "tool_name": "Write",
+  "tool_input": {
+    "file_path": "C:\\Users\\<user>\\AppData\\Local\\Temp\\basaka-probe-work\\repo1\\hello.txt",
+    "content": "hi"
+  },
+  "tool_use_id": "call_00_JS7Ep82BKOyjtyeixuUP9917"
+}

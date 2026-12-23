@@ -1,0 +1,6 @@
+{
+  "type": "api-request-route",
+  "provider": "customEndpoint",
+  "credential": "token",
+  "sessionId": "e49465a1-2e15-4212-a0de-b621e8ac8158"
+}

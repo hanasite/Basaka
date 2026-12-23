@@ -1,0 +1,24 @@
+{
+  "session_id": "fb202ffd-8d38-462a-874e-1685132e42af",
+  "transcript_path": "C:\\Users\\<user>\\AppData\\Local\\Temp\\basaka-probe-work\\cfg-hooks\\projects\\C--Users-<user>-AppData-Local-Temp-basaka-probe-work-repo1\\fb202ffd-8d38-462a-874e-1685132e42af.jsonl",
+  "cwd": "C:\\Users\\<user>\\AppData\\Local\\Temp\\basaka-probe-work\\repo1",
+  "prompt_id": "c12d4d05-1b8c-42f7-9d19-6d52a7fe04b0",
+  "permission_mode": "default",
+  "effort": {
+    "level": "medium"
+  },
+  "model": "claude-haiku-5-5",
+  "context_window": {
+    "context_window_size": 1000000
+  },
+  "hook_event_name": "PostToolUseFailure",
+  "tool_name": "PowerShell",
+  "tool_input": {
+    "command": "throw 'probe-fail'",
+    "description": "Run the requested throw command"
+  },
+  "tool_use_id": "call_00_4Of73QxbCr5eClSDrK203513",
+  "error": "Exit code 1\nException: probe-fail",
+  "is_interrupt": false,
+  "duration_ms": 775
+}

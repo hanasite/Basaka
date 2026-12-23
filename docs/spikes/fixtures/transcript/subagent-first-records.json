@@ -1,0 +1,83 @@
+[
+  {
+    "parentUuid": null,
+    "isSidechain": true,
+    "promptId": "f132d708-2bc7-470a-b3ab-5b7f6ce5d8ba",
+    "agentId": "adb464d7e80dd5736",
+    "type": "user",
+    "message": {
+      "role": "user",
+      "content": "Reply with exactly: SUB"
+    },
+    "rowSource": "recorded",
+    "uuid": "56b3d554-0397-490d-8426-4b928e079b32",
+    "timestamp": "2026-12-23T14:13:24.145Z",
+    "brief": "asked",
+    "userType": "external",
+    "entrypoint": "sdk-cli",
+    "cwd": "C:\\Users\\<user>\\AppData\\Local\\Temp\\basaka-probe-work\\repo1",
+    "sessionId": "fa89895e-35a6-45ad-8436-efe8bd8d9f72",
+    "version": "2.1.357",
+    "gitBranch": "main",
+    "toolLimits": {
+      "tools": [
+        "*"
+      ]
+    }
+  },
+  {
+    "parentUuid": "56b3d554-0397-490d-8426-4b928e079b32",
+    "isSidechain": true,
+    "agentId": "adb464d7e80dd5736",
+    "attachment": {
+      "type": "deferred_tools_delta",
+      "addedNames": [
+        "CronCreate",
+        "CronDelete",
+        "CronList",
+        "EnterWorktree",
+        "ExitWorktree",
+        "NotebookEdit",
+        "SendMessage",
+        "TaskStop",
+        "WebFetch",
+        "WebSearch"
+      ],
+      "addedLines": [
+        "CronCreate",
+        "CronDelete",
+        "CronList",
+        "EnterWorktree",
+        "ExitWorktree",
+        "NotebookEdit",
+        "SendMessage",
+        "TaskStop",
+        "WebFetch",
+        "WebSearch"
+      ],
+      "removedNames": [],
+      "wireHiddenNames": [],
+      "readdedNames": []
+    },
+    "type": "attachment",
+    "uuid": "075adfa5-94b4-4fdc-8cea-3979afb9ec33",
+    "timestamp": "2026-12-23T14:13:24.486Z",
+    "rendered": [
+      {
+        "content": "<system-reminder>\nThe following deferred tools are now available via ToolSearch. Their schemas are NOT loaded — calling them directly will fail with InputValidationError. Use ToolSearch with query \"select:<name>[,<name>...]\" to load tool schemas before calling them:\nCronCreate\nCronDelete\nCronList\nEn...<truncated>"
+      }
+    ],
+    "renderedRole": "system",
+    "userType": "external",
+    "entrypoint": "sdk-cli",
+    "cwd": "C:\\Users\\<user>\\AppData\\Local\\Temp\\basaka-probe-work\\repo1",
+    "sessionId": "fa89895e-35a6-45ad-8436-efe8bd8d9f72",
+    "version": "2.1.357",
+    "gitBranch": "main",
+    "toolLimits": {
+      "tools": [
+        "*"
+      ]
+    }
+  }
+]

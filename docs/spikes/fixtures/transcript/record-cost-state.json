@@ -1,0 +1,26 @@
+{
+  "type": "cost-state",
+  "sessionId": "e49465a1-2e15-4212-a0de-b621e8ac8158",
+  "totalCostUSD": 0.00182338,
+  "totalAPIDuration": 1279,
+  "totalAPIDurationWithoutRetries": 1279,
+  "totalToolDuration": 28,
+  "totalLinesAdded": 1,
+  "totalLinesRemoved": 0,
+  "totalDuration": 6358,
+  "startTime": 1798035163060,
+  "modelUsage": {
+    "claude-haiku-5-5": {
+      "inputTokens": 15605,
+      "outputTokens": 216,
+      "thinkingTokens": 134,
+      "cacheReadInputTokens": 15488,
+      "cacheCreationInputTokens": 0,
+      "cacheCreationEphemeral5mInputTokens": 0,
+      "cacheCreationEphemeral1hInputTokens": 0,
+      "webSearchRequests": 0,
+      "costUSD": 0.00182338
+    }
+  },
+  "hasUnknownModelCost": false
+}
