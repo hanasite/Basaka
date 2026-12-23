@@ -2,15 +2,24 @@
 //!
 //! Every conversation gets its own Claude Code config directory under the
 //! Basaka home (`BASAKA_HOME` override, otherwise the platform app-data dir).
-//! Task 3 always uses isolated config dirs; shared-config mode is Task 4.
+//! Isolation mode A (default) uses that per-conversation directory; mode B
+//! (`shared`) reuses the user's real Claude config dir.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use basaka_core::agent::IsolationMode;
 use basaka_core::{BasakaError, Result};
 
 /// Environment variable overriding the Basaka application data directory.
 pub const BASAKA_HOME_ENV: &str = "BASAKA_HOME";
+
+/// Claude Code config directory override (the user's config dir when set).
+pub const CLAUDE_CONFIG_DIR_ENV: &str = "CLAUDE_CONFIG_DIR";
+
+/// Environment variable selecting the default isolation mode
+/// (`isolated` | `shared`).
+pub const BASAKA_ISOLATION_ENV: &str = "BASAKA_ISOLATION";
 
 fn env_os(key: &str) -> Option<OsString> {
     std::env::var_os(key).filter(|value| !value.is_empty())
@@ -63,6 +72,52 @@ pub fn basaka_home() -> Result<PathBuf> {
     home_from(&env_os)
 }
 
+fn user_home_from(lookup: &dyn Fn(&str) -> Option<OsString>) -> Result<PathBuf> {
+    #[cfg(windows)]
+    let home = lookup("USERPROFILE").or_else(|| lookup("HOME"));
+    #[cfg(not(windows))]
+    let home = lookup("HOME").or_else(|| lookup("USERPROFILE"));
+    home.map(PathBuf::from)
+        .ok_or_else(|| BasakaError::Internal("cannot determine user home directory".into()))
+}
+
+/// Resolve the user's home directory.
+pub fn user_home_dir() -> Result<PathBuf> {
+    user_home_from(&env_os)
+}
+
+/// Resolve the user's Claude config directory for a lookup function:
+/// `CLAUDE_CONFIG_DIR` when set, otherwise `<home>/.claude`.
+pub fn user_claude_config_dir_from(lookup: &dyn Fn(&str) -> Option<OsString>) -> Result<PathBuf> {
+    if let Some(value) = lookup(CLAUDE_CONFIG_DIR_ENV) {
+        return Ok(PathBuf::from(value));
+    }
+    Ok(user_home_from(lookup)?.join(".claude"))
+}
+
+/// Resolve the user's real Claude config dir (`CLAUDE_CONFIG_DIR` or
+/// `~/.claude`). Shared isolation mode (B) uses this directory directly.
+pub fn user_claude_config_dir() -> Result<PathBuf> {
+    user_claude_config_dir_from(&env_os)
+}
+
+/// Parse an isolation mode string; anything other than `shared` is isolated.
+pub fn parse_isolation_mode(raw: &str) -> IsolationMode {
+    if raw.trim().eq_ignore_ascii_case("shared") {
+        IsolationMode::Shared
+    } else {
+        IsolationMode::Isolated
+    }
+}
+
+/// Default isolation mode from `BASAKA_ISOLATION` (default isolated).
+pub fn isolation_from_env() -> IsolationMode {
+    env_os(BASAKA_ISOLATION_ENV)
+        .and_then(|value| value.into_string().ok())
+        .map(|value| parse_isolation_mode(&value))
+        .unwrap_or_default()
+}
+
 fn validate_conversation_id(conversation_id: &str) -> Result<()> {
     if conversation_id.is_empty()
         || conversation_id.contains('/')
@@ -93,6 +148,16 @@ pub fn config_dir_for(conversation_id: &str) -> Result<PathBuf> {
     let dir = config_dir_in(&home, conversation_id)?;
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
+}
+
+/// Path of the persisted memory baseline manifest for a conversation under
+/// the Basaka home.
+pub fn memory_baseline_in(home: &Path, conversation_id: &str) -> Result<PathBuf> {
+    validate_conversation_id(conversation_id)?;
+    Ok(home
+        .join("conversations")
+        .join(conversation_id)
+        .join("memory-baseline.json"))
 }
 
 #[cfg(test)]
@@ -173,5 +238,49 @@ mod tests {
         );
         assert!(dir.is_dir());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn user_claude_config_dir_prefers_env_override() {
+        let mut vars = HashMap::new();
+        vars.insert("HOME", OsString::from("/home/x"));
+        vars.insert("USERPROFILE", OsString::from("C:/Users/x"));
+        {
+            let lookup = |key: &str| vars.get(key).cloned();
+            let dir = user_claude_config_dir_from(&lookup).unwrap();
+            #[cfg(windows)]
+            assert_eq!(dir, PathBuf::from("C:/Users/x/.claude"));
+            #[cfg(not(windows))]
+            assert_eq!(dir, PathBuf::from("/home/x/.claude"));
+        }
+
+        vars.insert(CLAUDE_CONFIG_DIR_ENV, OsString::from("/tmp/custom-claude"));
+        let lookup = |key: &str| vars.get(key).cloned();
+        assert_eq!(
+            user_claude_config_dir_from(&lookup).unwrap(),
+            PathBuf::from("/tmp/custom-claude")
+        );
+    }
+
+    #[test]
+    fn isolation_mode_parsing_defaults_to_isolated() {
+        assert_eq!(parse_isolation_mode("shared"), IsolationMode::Shared);
+        assert_eq!(parse_isolation_mode(" SHARED "), IsolationMode::Shared);
+        assert_eq!(parse_isolation_mode("isolated"), IsolationMode::Isolated);
+        assert_eq!(parse_isolation_mode("anything"), IsolationMode::Isolated);
+        assert_eq!(IsolationMode::default(), IsolationMode::Isolated);
+    }
+
+    #[test]
+    fn memory_baseline_path_rejects_traversal() {
+        let home = Path::new("/tmp/basaka-home");
+        assert_eq!(
+            memory_baseline_in(home, "conv_1").unwrap(),
+            home.join("conversations")
+                .join("conv_1")
+                .join("memory-baseline.json")
+        );
+        assert!(memory_baseline_in(home, "../escape").is_err());
+        assert!(memory_baseline_in(home, "").is_err());
     }
 }

@@ -5,6 +5,8 @@
 pub mod config;
 pub mod conversations;
 pub mod hooks;
+pub mod import;
+pub mod memory;
 pub mod merge_gate;
 pub mod projection;
 pub mod pty;
@@ -14,11 +16,25 @@ pub mod service;
 pub mod store;
 pub mod watcher;
 
-pub use config::{basaka_home, config_dir_for, config_dir_in, BASAKA_HOME_ENV};
+pub use config::{
+    basaka_home, config_dir_for, config_dir_in, isolation_from_env, memory_baseline_in,
+    parse_isolation_mode, user_claude_config_dir, user_claude_config_dir_from, user_home_dir,
+    BASAKA_HOME_ENV, BASAKA_ISOLATION_ENV, CLAUDE_CONFIG_DIR_ENV,
+};
 pub use conversations::ConversationStore;
 pub use hooks::{
     hook_command_for, resolve_hook_command, HookIngestError, HOOK_BIN_ENV, HOOK_TOKEN_ENV,
     HOOK_URL_ENV,
+};
+pub use import::{
+    apply_import, import_dest_dir_in, import_items, plan_import, ImportAction, ImportItem,
+    ImportItemKind, ImportOptions, ImportPlan, ImportReport,
+};
+pub use memory::{
+    apply_memory_changes, capture_baseline, ensure_baseline, list_memory_changes,
+    memory_dir_for_project, memory_dir_for_worktree, read_baseline, scan_memory_dir,
+    user_memory_dir_for_worktree, write_baseline, MemoryApplyAction, MemoryApplyFile,
+    MemoryApplyOutcome, MemoryApplyResult, MemoryBaseline, MemoryChange, MemoryChanges,
 };
 pub use merge_gate::MergeGateRecord;
 pub use projection::{branch_from_head, CommitRow, MergeGateRow, RefRow, RepoRow, WorktreeRow};

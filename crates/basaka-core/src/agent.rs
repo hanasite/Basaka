@@ -158,6 +158,17 @@ pub struct Run {
     pub exit_code: Option<i32>,
 }
 
+/// Session isolation mode for Claude Code config directories.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum IsolationMode {
+    /// A (default): per-conversation config dir under the Basaka home.
+    #[default]
+    Isolated,
+    /// B (fallback): share the user's real `~/.claude` config dir.
+    Shared,
+}
+
 /// Agent launch profile. v0.1 supports Claude Code only.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -167,6 +178,10 @@ pub struct AgentProfile {
     pub model: Option<String>,
     pub extra_args: Vec<String>,
     pub env: BTreeMap<String, String>,
+    /// Optional isolation override; `None` inherits the engine config
+    /// (default [`IsolationMode::Isolated`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<IsolationMode>,
 }
 
 #[cfg(test)]

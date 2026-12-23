@@ -299,6 +299,32 @@ pub struct SessionOutputPayload {
     pub truncated: bool,
 }
 
+/// File change kind reported by `memory.changed` (added/modified only;
+/// deletions are not reviewable copies back to the user area).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryChangeKind {
+    Added,
+    Modified,
+}
+
+/// One memory file changed relative to the conversation's baseline snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct MemoryChangedFile {
+    pub path: String,
+    pub kind: MemoryChangeKind,
+}
+
+/// Emitted when a run ends with pending auto-memory changes under the
+/// conversation's isolated config dir.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct MemoryChangedPayload {
+    pub conversation_id: ConversationId,
+    pub changes: Vec<MemoryChangedFile>,
+}
+
 // ---------------------------------------------------------------------------
 // 3.5 MergeGate payloads
 // ---------------------------------------------------------------------------
@@ -483,6 +509,8 @@ pub enum EventPayload {
     SessionObservationRecovered(SessionObservationRecoveredPayload),
     #[serde(rename = "session.output")]
     SessionOutput(SessionOutputPayload),
+    #[serde(rename = "memory.changed")]
+    MemoryChanged(MemoryChangedPayload),
     #[serde(rename = "merge_gate.created")]
     MergeGateCreated(MergeGateCreatedPayload),
     #[serde(rename = "merge_gate.preflighted")]
@@ -537,6 +565,7 @@ impl EventPayload {
             EventPayload::SessionObservationDegraded(_) => "session.observation_degraded",
             EventPayload::SessionObservationRecovered(_) => "session.observation_recovered",
             EventPayload::SessionOutput(_) => "session.output",
+            EventPayload::MemoryChanged(_) => "memory.changed",
             EventPayload::MergeGateCreated(_) => "merge_gate.created",
             EventPayload::MergeGatePreflighted(_) => "merge_gate.preflighted",
             EventPayload::MergeGateConflict(_) => "merge_gate.conflict",
@@ -763,6 +792,13 @@ mod tests {
                 text_excerpt: "hello".into(),
                 truncated: false,
             }),
+            EventPayload::MemoryChanged(MemoryChangedPayload {
+                conversation_id: "c1".into(),
+                changes: vec![MemoryChangedFile {
+                    path: "MEMORY.md".into(),
+                    kind: MemoryChangeKind::Added,
+                }],
+            }),
             EventPayload::MergeGateCreated(MergeGateCreatedPayload {
                 gate_id: "g1".into(),
                 source_ref: "refs/heads/feat".into(),
@@ -834,7 +870,7 @@ mod tests {
         let mut names: Vec<&str> = payloads.iter().map(|p| p.event_type()).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 36, "expected 36 distinct v0.1 event types");
+        assert_eq!(names.len(), 37, "expected 37 distinct v0.1 event types");
         for name in &names {
             assert!(
                 !name.is_empty()
@@ -846,6 +882,7 @@ mod tests {
         }
         assert!(names.contains(&"repo.opened"));
         assert!(names.contains(&"session.observation_recovered"));
+        assert!(names.contains(&"memory.changed"));
         assert!(names.contains(&"merge_gate.recovered"));
     }
 

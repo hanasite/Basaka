@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 
-use basaka_core::agent::AgentProfile;
+use basaka_core::agent::{AgentProfile, IsolationMode};
 use basaka_core::error::BasakaError;
 use basaka_core::ids::ConversationId;
 use serde::{Deserialize, Serialize};
@@ -138,6 +138,16 @@ pub struct LaunchContext {
     #[serde(default)]
     pub new_session_id: Option<String>,
     pub hook: Option<HookWiring>,
+    /// Config directory isolation mode. `Isolated` (default) lets the adapter
+    /// write provider settings/trust seed into `config_dir`. `Shared` treats
+    /// `config_dir` as the user's real `~/.claude`: the adapter must not write
+    /// there and only passes dynamic env/hook wiring.
+    #[serde(default)]
+    pub isolation: IsolationMode,
+    /// Directory for generated hook settings files when `config_dir` must not
+    /// be written (shared mode). Defaults to `config_dir` in isolated mode.
+    #[serde(default)]
+    pub hook_settings_dir: Option<PathBuf>,
 }
 
 /// Contract implemented by each agent provider (v0.1: Claude Code).
@@ -227,6 +237,7 @@ mod tests {
             model: Some("mock-1".into()),
             extra_args: vec!["--verbose".into()],
             env,
+            isolation: None,
         }
     }
 
@@ -238,6 +249,8 @@ mod tests {
             resume_session_id: resume.map(str::to_string),
             new_session_id: None,
             hook,
+            isolation: IsolationMode::Isolated,
+            hook_settings_dir: None,
         }
     }
 
@@ -379,6 +392,8 @@ mod tests {
             resume_session_id: None,
             new_session_id: Some("uuid-1".into()),
             hook: Some(wiring),
+            isolation: IsolationMode::Isolated,
+            hook_settings_dir: None,
         };
         assert!(!format!("{ctx:?}").contains("hook-secret"));
     }
@@ -394,6 +409,8 @@ mod tests {
         });
         let ctx: LaunchContext = serde_json::from_value(value).unwrap();
         assert_eq!(ctx.new_session_id, None);
+        assert_eq!(ctx.isolation, IsolationMode::Isolated);
+        assert_eq!(ctx.hook_settings_dir, None);
     }
 
     #[test]

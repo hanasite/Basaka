@@ -179,8 +179,20 @@ AgentProfile {
   model: Option<String>            // 可空 = 用 CLI 默认
   extra_args: Vec<String>          // argv 追加，不经 shell
   env: BTreeMap<String, String>    // 如配置目录覆盖，值待实测
+  isolation: Option<IsolationMode> // 可空 = 继承引擎默认（isolated）
 }
+
+IsolationMode = isolated | shared
 ```
+- `isolated`（A，默认）：每 conversation 独立 Claude 配置目录
+  `<BASAKA_HOME>/conversations/<conversation_id>/claude`；可写 provider env
+  settings 与 trust seed。
+- `shared`（B，兜底）：复用用户真实 Claude 配置目录（`CLAUDE_CONFIG_DIR` 或
+  `~/.claude`）；adapter 不写入该目录，仅动态注入 env 与 `--settings` hook 配置。
+  引擎默认值可由 `BASAKA_ISOLATION` / `basaka-engine --isolation` 设置。
+- 导入（`basaka import` / RPC `import.plan`、`import.apply`）只作用于 A 模式
+  隔离目录：可选复制用户全局 `CLAUDE.md`、`skills/`、`settings.json`（`env` 始终
+  排除，`hooks` 默认排除）。
 
 ### 2.8 MergeGate
 ```
@@ -249,6 +261,11 @@ MergeGate ─▶ source Ref / target Ref / snapshot
 
 - 持久化于 `.basaka/`（默认放在仓库外用户数据目录，按 repo id 分目录；或仓库内 `.basaka/` 且加入 `.git/info/exclude`——默认选前者，待定项见 MVP_SCOPE）：
   - Event 日志（SQLite）、投影状态、Conversation/Session/Run 索引、LaneDisplayConfig、AgentProfile、MergeGate 记录。
+- 引擎用户数据（`BASAKA_HOME` 或平台 app-data 目录）：
+  - 隔离模式 A 的每 conversation Claude 配置目录：`conversations/<conversation_id>/claude`；
+  - Auto-memory 基线：`conversations/<conversation_id>/memory-baseline.json`
+    （相对路径 -> SHA-256，仅哈希不存内容）；支持
+    `memory.list_changes` / `memory.apply_to_user` 审阅后写回用户区域。
 - **不持久化**：Lane 本身、Commit/Ref/Worktree 的 Git 状态（每次从 Git 扫描）。
 - 子代理不入库。
 

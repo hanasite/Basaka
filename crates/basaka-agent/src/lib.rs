@@ -12,7 +12,7 @@ pub use adapter::{
 };
 pub use claude::{
     build_hook_settings, cwd_slug, find_session_file, hook_event_to_signals, parse_hook_envelope,
-    read_provider_env, transcript_records_to_signals, ClaudeAdapter, HookEnvelope,
+    read_provider_env, sha256_hex, transcript_records_to_signals, ClaudeAdapter, HookEnvelope,
     TranscriptRecord, TranscriptTail,
 };
 pub use resolver::{

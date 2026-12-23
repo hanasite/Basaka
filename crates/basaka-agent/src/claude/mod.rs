@@ -2,7 +2,7 @@
 //! hook envelope parsing, and transcript parsing.
 
 pub mod detect;
-mod hash;
+pub mod hash;
 pub mod hooks;
 pub mod launch;
 pub mod transcript;
@@ -15,6 +15,7 @@ use basaka_core::error::BasakaError;
 use crate::adapter::{AgentAdapter, AgentCapabilities, AgentDetect, LaunchContext, LaunchPlan};
 
 pub use detect::{detect_program, parse_version};
+pub use hash::sha256_hex;
 pub use hooks::{
     build_hook_settings, hook_event_to_signals, parse_hook_envelope, tool_input_digest,
     validate_hook_command, HookEnvelope, HookEventName, HookPayload, PermissionRequestPayload,
@@ -24,8 +25,8 @@ pub use hooks::{
 };
 pub use launch::{
     claude_config_path_key, default_user_settings_path, ensure_trust_seed, read_provider_env,
-    write_provider_settings, ProviderEnv, CLAUDE_BIN_ENV, CLAUDE_JSON_FILE, HOOK_SETTINGS_FILE,
-    NESTED_CLAUDE_ENV_REMOVED, SETTINGS_FILE, USER_CLAUDE_SETTINGS_ENV,
+    write_provider_settings, ProviderEnv, CLAUDE_BIN_ENV, CLAUDE_CONFIG_DIR_ENV, CLAUDE_JSON_FILE,
+    HOOK_SETTINGS_FILE, NESTED_CLAUDE_ENV_REMOVED, SETTINGS_FILE, USER_CLAUDE_SETTINGS_ENV,
 };
 pub use transcript::{
     cwd_slug, find_session_file, find_session_file_for_cwd, find_subagent_files,
@@ -186,6 +187,7 @@ mod tests {
             model: None,
             extra_args: vec!["--verbose".into()],
             env,
+            isolation: None,
         }
     }
 
@@ -215,6 +217,8 @@ mod tests {
             resume_session_id: resume_session_id.map(str::to_string),
             new_session_id: new_session_id.map(str::to_string),
             hook,
+            isolation: basaka_core::agent::IsolationMode::Isolated,
+            hook_settings_dir: None,
         }
     }
 
@@ -600,5 +604,118 @@ mod tests {
             settings["env"]["ANTHROPIC_BASE_URL"],
             "http://127.0.0.1:15721"
         );
+    }
+
+    fn snapshot_tree(root: &Path) -> BTreeMap<String, Vec<u8>> {
+        fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+            let Ok(entries) = fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let rel = path
+                    .strip_prefix(base)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if path.is_dir() {
+                    walk(base, &path, out);
+                } else {
+                    out.insert(rel, fs::read(&path).unwrap());
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(root, root, &mut out);
+        out
+    }
+
+    #[test]
+    fn shared_isolation_never_writes_user_config_dir() {
+        let temp = TempDir::new("shared");
+        let user_settings = write_fake_user_settings(temp.path());
+        let adapter = adapter(&user_settings);
+        let shared = temp.path().join("user-claude");
+        fs::create_dir_all(&shared).unwrap();
+        // Existing user settings must stay byte-identical (no provider/trust/
+        // hook files written into the real config dir).
+        let existing = serde_json::to_vec_pretty(&serde_json::json!({
+            "env": {"ANTHROPIC_AUTH_TOKEN": "existing-sentinel"},
+            "theme": "dark"
+        }))
+        .unwrap();
+        fs::write(shared.join(SETTINGS_FILE), &existing).unwrap();
+        let before = snapshot_tree(&shared);
+        assert_eq!(before.len(), 1);
+
+        let scratch = temp.path().join("basaka-scratch");
+        let session_id = Uuid::new_v4().to_string();
+        let mut ctx = context(
+            temp.path(),
+            None,
+            Some(&session_id),
+            Some(hook_wiring("basaka-hook hook-forward")),
+        );
+        ctx.config_dir = shared.clone();
+        ctx.isolation = basaka_core::agent::IsolationMode::Shared;
+        ctx.hook_settings_dir = Some(scratch.clone());
+        let plan = adapter.build_launch(&profile(), &ctx).unwrap();
+
+        let after = snapshot_tree(&shared);
+        assert_eq!(before, after);
+        assert!(!shared.join(CLAUDE_JSON_FILE).exists());
+        assert!(!shared.join(HOOK_SETTINGS_FILE).exists());
+        assert!(!shared.join(SETTINGS_FILE).exists() || after.contains_key(SETTINGS_FILE));
+
+        let expected_hook_settings = scratch.join(HOOK_SETTINGS_FILE);
+        assert!(expected_hook_settings.is_file());
+        assert!(plan.args.iter().any(|arg| arg == "--settings"));
+        assert!(plan
+            .args
+            .iter()
+            .any(|arg| arg == &expected_hook_settings.to_string_lossy()));
+        assert!(!plan
+            .args
+            .iter()
+            .any(|arg| arg == &shared.join(HOOK_SETTINGS_FILE).to_string_lossy()));
+        assert_eq!(plan.config_dir, Some(shared.clone()));
+        assert_eq!(
+            plan.env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+            Some(shared.to_string_lossy().as_ref())
+        );
+        // Provider env is still injected dynamically into the child env.
+        assert_eq!(
+            plan.env.get("ANTHROPIC_AUTH_TOKEN").map(String::as_str),
+            Some(PROVIDER_TOKEN)
+        );
+        assert_eq!(
+            plan.env.get("BASAKA_HOOK_TOKEN").map(String::as_str),
+            Some(HOOK_TOKEN)
+        );
+    }
+
+    #[test]
+    fn shared_isolation_without_scratch_dir_errors_and_writes_nothing() {
+        let temp = TempDir::new("shared-noscratch");
+        let user_settings = write_fake_user_settings(temp.path());
+        let adapter = adapter(&user_settings);
+        let shared = temp.path().join("user-claude");
+        fs::create_dir_all(&shared).unwrap();
+        let session_id = Uuid::new_v4().to_string();
+        let mut ctx = context(
+            temp.path(),
+            None,
+            Some(&session_id),
+            Some(hook_wiring("basaka-hook hook-forward")),
+        );
+        ctx.config_dir = shared.clone();
+        ctx.isolation = basaka_core::agent::IsolationMode::Shared;
+        ctx.hook_settings_dir = None;
+        let err = adapter.build_launch(&profile(), &ctx).unwrap_err();
+        assert!(err.to_string().contains("hook_settings_dir"));
+        assert!(snapshot_tree(&shared).is_empty());
+        assert!(!shared.join(SETTINGS_FILE).exists());
+        assert!(!shared.join(CLAUDE_JSON_FILE).exists());
+        assert!(!shared.join(HOOK_SETTINGS_FILE).exists());
     }
 }

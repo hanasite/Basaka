@@ -59,6 +59,7 @@ struct Phase2Env {
     env_dir: std::path::PathBuf,
     args_file: std::path::PathBuf,
     home: std::path::PathBuf,
+    user_config: std::path::PathBuf,
 }
 
 impl Phase2Env {
@@ -68,6 +69,8 @@ impl Phase2Env {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let temp = TempDir::new();
         let home = temp.join("basaka-home");
+        let user_config = temp.join("user-claude");
+        std::fs::create_dir_all(&user_config).unwrap();
         let env_dir = temp.join("agent-env");
         let args_file = temp.join("agent-args.txt");
         let settings_path = temp.join("user-settings.json");
@@ -89,6 +92,10 @@ impl Phase2Env {
                 "BASAKA_USER_CLAUDE_SETTINGS",
                 settings_path.to_string_lossy().into_owned(),
             ),
+            (
+                "CLAUDE_CONFIG_DIR",
+                user_config.to_string_lossy().into_owned(),
+            ),
             ("BASAKA_HOOK_BIN", HOOK_BIN.to_string()),
             ("BASAKA_HOME", home.to_string_lossy().into_owned()),
             ("FAKE_AGENT_MODE", "interactive".to_string()),
@@ -105,6 +112,7 @@ impl Phase2Env {
             env_dir,
             args_file,
             home,
+            user_config,
         }
     }
 }
@@ -646,6 +654,199 @@ async fn hook_http_auth_errors_and_basaka_hook_shim() {
 
     let (status, body) = rpc(addr, token, "run.stop", json!({ "run_id": run_id })).await;
     assert_eq!(status, 200, "{body}");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn rpc_memory_and_import_endpoints() {
+    let env = Phase2Env::new();
+    let repo = TestRepo::with_initial_commit();
+    let token = "phase2-memory-rpc-token";
+    let server = start_server(None, 0, token.to_string()).await.unwrap();
+    let addr = server.addr();
+
+    let (status, body) = rpc(
+        addr,
+        token,
+        "repo.open",
+        json!({ "path": repo.path().to_string_lossy() }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    result_ok(&body);
+
+    let (status, body) = rpc(addr, token, "conversation.create", json!({})).await;
+    assert_eq!(status, 200, "{body}");
+    let conversation_id = result_ok(&body)["id"].as_str().unwrap().to_string();
+
+    // Import plan/apply from a temp user source dir.
+    let source = env.temp.join("import-source");
+    std::fs::create_dir_all(source.join("skills/demo")).unwrap();
+    std::fs::write(source.join("CLAUDE.md"), "imported rules\n").unwrap();
+    std::fs::write(source.join("skills/demo/SKILL.md"), "skill\n").unwrap();
+    let settings = json!({
+        "env": {"ANTHROPIC_AUTH_TOKEN": "import-secret-token"},
+        "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "user-hook"}]}]},
+        "theme": "dark"
+    });
+    std::fs::write(
+        source.join("settings.json"),
+        serde_json::to_vec_pretty(&settings).unwrap(),
+    )
+    .unwrap();
+
+    let (status, body) = rpc(
+        addr,
+        token,
+        "import.plan",
+        json!({
+            "conversation_id": conversation_id,
+            "source_dir": source.to_string_lossy()
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let plan = result_ok(&body);
+    assert_eq!(plan["items"].as_array().unwrap().len(), 3);
+    assert_eq!(plan["settings_keys"], json!(["theme"]));
+    assert_eq!(plan["skipped_settings_keys"], json!(["env", "hooks"]));
+    let plan_text = plan.to_string();
+    assert!(!plan_text.contains("import-secret-token"));
+    assert!(!plan_text.contains("user-hook"));
+    let config_dir = env
+        .home
+        .join("conversations")
+        .join(&conversation_id)
+        .join("claude");
+    assert!(!config_dir.join("CLAUDE.md").exists());
+
+    let (status, body) = rpc(
+        addr,
+        token,
+        "import.apply",
+        json!({
+            "conversation_id": conversation_id,
+            "source_dir": source.to_string_lossy(),
+            "include_hooks": false
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let report = result_ok(&body);
+    assert_eq!(report["applied"].as_array().unwrap().len(), 3);
+    assert!(!body.to_string().contains("import-secret-token"));
+    assert_eq!(
+        std::fs::read_to_string(config_dir.join("CLAUDE.md")).unwrap(),
+        "imported rules\n"
+    );
+    let dest_settings = std::fs::read_to_string(config_dir.join("settings.json")).unwrap();
+    assert!(!dest_settings.contains("import-secret-token"));
+    assert!(!dest_settings.contains("user-hook"));
+    assert!(dest_settings.contains("\"theme\": \"dark\""));
+
+    // memory.list_changes: baseline captured at conversation start; a new
+    // memory file shows up as added.
+    let slug = basaka_agent::cwd_slug(&repo.path().to_string_lossy());
+    let memory_dir = config_dir.join("projects").join(&slug).join("memory");
+    std::fs::create_dir_all(&memory_dir).unwrap();
+    std::fs::write(memory_dir.join("note.md"), "rpc memory body").unwrap();
+
+    let (status, body) = rpc(
+        addr,
+        token,
+        "memory.list_changes",
+        json!({ "conversation_id": conversation_id }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let changes = result_ok(&body);
+    assert_eq!(changes["isolation"], "isolated");
+    assert_eq!(changes["slug"], slug);
+    assert_eq!(changes["changed"].as_array().unwrap().len(), 1);
+    assert_eq!(changes["changed"][0]["path"], "note.md");
+    assert_eq!(changes["changed"][0]["kind"], "added");
+    assert!(!changes.to_string().contains("rpc memory body"));
+
+    // Dry-run apply writes nothing; explicit apply copies to temp user dir.
+    let user_memory = env
+        .user_config
+        .join("projects")
+        .join(&slug)
+        .join("memory")
+        .join("note.md");
+    let (status, body) = rpc(
+        addr,
+        token,
+        "memory.apply_to_user",
+        json!({ "conversation_id": conversation_id, "paths": ["note.md"] }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let dry = result_ok(&body);
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["applied"], false);
+    assert_eq!(dry["files"].as_array().unwrap().len(), 1);
+    assert_eq!(dry["remaining"].as_array().unwrap().len(), 1);
+    assert!(!user_memory.exists());
+
+    let (status, body) = rpc(
+        addr,
+        token,
+        "memory.apply_to_user",
+        json!({ "conversation_id": conversation_id, "paths": ["note.md"], "apply": true }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let applied = result_ok(&body);
+    assert_eq!(applied["dry_run"], false);
+    assert_eq!(applied["applied"], true);
+    assert!(applied["remaining"].as_array().unwrap().is_empty());
+    assert_eq!(
+        std::fs::read_to_string(&user_memory).unwrap(),
+        "rpc memory body"
+    );
+
+    let (status, body) = rpc(
+        addr,
+        token,
+        "memory.list_changes",
+        json!({ "conversation_id": conversation_id }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(result_ok(&body)["changed"].as_array().unwrap().is_empty());
+
+    // Applying the same path again is a business error.
+    let (status, body) = rpc(
+        addr,
+        token,
+        "memory.apply_to_user",
+        json!({ "conversation_id": conversation_id, "paths": ["note.md"], "apply": true }),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(body["ok"], Value::Bool(false));
+
+    // Validation errors.
+    let (status, body) = rpc(
+        addr,
+        token,
+        "memory.apply_to_user",
+        json!({ "conversation_id": conversation_id, "paths": [] }),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(body["error"]["code"], "INVALID_PARAMS");
+    let (status, body) = rpc(
+        addr,
+        token,
+        "memory.list_changes",
+        json!({ "conversation_id": "conv_missing" }),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(body["error"]["code"], "INVALID_PARAMS");
+
     server.shutdown().await;
 }
 

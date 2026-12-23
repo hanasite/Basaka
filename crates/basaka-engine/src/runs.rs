@@ -31,14 +31,15 @@ use basaka_agent::{
     DEFAULT_SILENCE_THRESHOLD,
 };
 use basaka_core::agent::{
-    AgentProfile, Conversation, ConversationKind, ConversationState, ObservationLevel, Run,
-    RunState, SessionRecord,
+    AgentProfile, Conversation, ConversationKind, ConversationState, IsolationMode,
+    ObservationLevel, Run, RunState, SessionRecord,
 };
 use basaka_core::event::{
     AgentExitedPayload, AgentStartedPayload, ConversationStateChangedPayload, EventEnvelope,
-    EventPayload, EventSource, RunCreatedPayload, RunExitedPayload, RunStartedPayload,
-    RunStateChangedPayload, SessionBoundPayload, SessionObservationDegradedPayload,
-    SessionObservationRecoveredPayload, SessionOutputPayload, SessionResumedPayload,
+    EventPayload, EventSource, MemoryChangedFile, MemoryChangedPayload, RunCreatedPayload,
+    RunExitedPayload, RunStartedPayload, RunStateChangedPayload, SessionBoundPayload,
+    SessionObservationDegradedPayload, SessionObservationRecoveredPayload, SessionOutputPayload,
+    SessionResumedPayload,
 };
 use basaka_core::ids::{RunId, WorktreeId};
 use basaka_core::{BasakaError, Result};
@@ -46,9 +47,11 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
-use crate::config::config_dir_in;
+use crate::config::{config_dir_in, memory_baseline_in};
 use crate::conversations::ConversationStore;
 use crate::hooks::{constant_time_eq, HookIngestError, HOOK_TOKEN_ENV, HOOK_URL_ENV};
+use crate::import::{self, ImportOptions, ImportPlan, ImportReport};
+use crate::memory::{self, MemoryApplyResult, MemoryChanges};
 use crate::projection::DEFAULT_CONVERSATION_PROFILE;
 use crate::pty::{
     spawn_pty, OutputRing, PtyExit, PtySession, PtySpawnSpec, DEFAULT_COLS, DEFAULT_ROWS,
@@ -88,6 +91,14 @@ pub struct RunManagerConfig {
     pub transcript_poll_interval: Option<Duration>,
     pub stop_grace: Duration,
     pub clock: Option<Arc<dyn Clock>>,
+    /// Default isolation mode for conversations whose profile does not set
+    /// one. `Isolated` (A) is the default; `Shared` (B) reuses the user's real
+    /// Claude config dir.
+    pub isolation: IsolationMode,
+    /// Override for the user's Claude config dir (shared mode B, memory
+    /// apply target, default import source). `None` resolves
+    /// `CLAUDE_CONFIG_DIR` or `<home>/.claude`.
+    pub user_config_dir: Option<PathBuf>,
     /// Test-only delay after PTY spawn and before the startup event appends,
     /// used by the early-hook regression test to widen the startup window.
     #[doc(hidden)]
@@ -110,6 +121,8 @@ impl RunManagerConfig {
             transcript_poll_interval: Some(DEFAULT_TRANSCRIPT_POLL),
             stop_grace: DEFAULT_STOP_GRACE,
             clock: None,
+            isolation: crate::config::isolation_from_env(),
+            user_config_dir: None,
             startup_delay: None,
         }
     }
@@ -156,6 +169,10 @@ struct LiveRun {
     run_id: RunId,
     conversation_id: String,
     worktree_id: WorktreeId,
+    worktree_path: PathBuf,
+    config_dir: PathBuf,
+    isolation: IsolationMode,
+    memory_baseline: Option<PathBuf>,
     provider_id: String,
     token: String,
     is_resume: bool,
@@ -388,6 +405,189 @@ impl RunManager {
         &self.inner.store
     }
 
+    pub fn basaka_home(&self) -> &Path {
+        &self.inner.home
+    }
+
+    /// User's Claude config dir: explicit config override, `CLAUDE_CONFIG_DIR`,
+    /// or `<home>/.claude`.
+    pub fn user_config_dir(&self) -> Result<PathBuf> {
+        match &self.inner.config.user_config_dir {
+            Some(dir) => Ok(dir.clone()),
+            None => crate::config::user_claude_config_dir(),
+        }
+    }
+
+    fn resolve_isolation(&self, profile: &AgentProfile) -> IsolationMode {
+        profile.isolation.unwrap_or(self.inner.config.isolation)
+    }
+
+    pub fn conversation_isolation(&self, conversation_id: &str) -> Result<IsolationMode> {
+        let conversation = self
+            .inner
+            .conversations
+            .get_conversation(conversation_id)?
+            .ok_or_else(|| {
+                BasakaError::Internal(format!("unknown conversation_id: {conversation_id}"))
+            })?;
+        let profile_id = self
+            .inner
+            .conversations
+            .conversation_profile(&conversation.id)?
+            .unwrap_or_else(|| DEFAULT_CONVERSATION_PROFILE.to_string());
+        let profile = self.resolve_profile(&profile_id, &conversation.provider_id)?;
+        Ok(self.resolve_isolation(&profile))
+    }
+
+    pub fn conversation_worktree_path(&self, conversation_id: &str) -> Result<PathBuf> {
+        let conversation = self
+            .inner
+            .conversations
+            .get_conversation(conversation_id)?
+            .ok_or_else(|| {
+                BasakaError::Internal(format!("unknown conversation_id: {conversation_id}"))
+            })?;
+        Ok(self.resolve_worktree(&conversation)?.1)
+    }
+
+    fn ensure_memory_baseline(&self, conversation: &Conversation) -> Result<()> {
+        let profile_id = self
+            .inner
+            .conversations
+            .conversation_profile(&conversation.id)?
+            .unwrap_or_else(|| DEFAULT_CONVERSATION_PROFILE.to_string());
+        let profile = self.resolve_profile(&profile_id, &conversation.provider_id)?;
+        if self.resolve_isolation(&profile) != IsolationMode::Isolated {
+            return Ok(());
+        }
+        let (_, worktree_path) = self.resolve_worktree(conversation)?;
+        let config_dir = config_dir_in(&self.inner.home, &conversation.id)?;
+        let baseline = memory_baseline_in(&self.inner.home, &conversation.id)?;
+        memory::ensure_baseline(&config_dir, &worktree_path, &baseline)?;
+        Ok(())
+    }
+
+    /// Lists pending auto-memory changes for a conversation. Shared-mode
+    /// conversations have no baseline and report an empty list.
+    pub fn memory_list_changes(&self, conversation_id: &str) -> Result<MemoryChanges> {
+        let conversation = self
+            .inner
+            .conversations
+            .get_conversation(conversation_id)?
+            .ok_or_else(|| {
+                BasakaError::Internal(format!("unknown conversation_id: {conversation_id}"))
+            })?;
+        let profile_id = self
+            .inner
+            .conversations
+            .conversation_profile(&conversation.id)?
+            .unwrap_or_else(|| DEFAULT_CONVERSATION_PROFILE.to_string());
+        let profile = self.resolve_profile(&profile_id, &conversation.provider_id)?;
+        let isolation = self.resolve_isolation(&profile);
+        let (_, worktree_path) = self.resolve_worktree(&conversation)?;
+        let slug = basaka_agent::cwd_slug(&worktree_path.to_string_lossy());
+        if isolation == IsolationMode::Shared {
+            return Ok(MemoryChanges {
+                conversation_id: conversation_id.to_string(),
+                isolation,
+                slug,
+                changed: Vec::new(),
+            });
+        }
+        let config_dir = config_dir_in(&self.inner.home, conversation_id)?;
+        let baseline = memory_baseline_in(&self.inner.home, conversation_id)?;
+        let changed = memory::list_memory_changes(&config_dir, &worktree_path, &baseline)?;
+        Ok(MemoryChanges {
+            conversation_id: conversation_id.to_string(),
+            isolation,
+            slug,
+            changed,
+        })
+    }
+
+    /// Plans (`apply=false`) or applies (`apply=true`) copying confirmed memory
+    /// files back to the user's `~/.claude/projects/<slug>/memory/`.
+    pub fn memory_apply_to_user(
+        &self,
+        conversation_id: &str,
+        paths: &[String],
+        apply: bool,
+    ) -> Result<MemoryApplyResult> {
+        let conversation = self
+            .inner
+            .conversations
+            .get_conversation(conversation_id)?
+            .ok_or_else(|| {
+                BasakaError::Internal(format!("unknown conversation_id: {conversation_id}"))
+            })?;
+        let profile_id = self
+            .inner
+            .conversations
+            .conversation_profile(&conversation.id)?
+            .unwrap_or_else(|| DEFAULT_CONVERSATION_PROFILE.to_string());
+        let profile = self.resolve_profile(&profile_id, &conversation.provider_id)?;
+        let isolation = self.resolve_isolation(&profile);
+        if isolation == IsolationMode::Shared {
+            return Err(BasakaError::Internal(
+                "shared isolation mode keeps memory in the user area; nothing to apply".into(),
+            ));
+        }
+        let (_, worktree_path) = self.resolve_worktree(&conversation)?;
+        let config_dir = config_dir_in(&self.inner.home, conversation_id)?;
+        let baseline = memory_baseline_in(&self.inner.home, conversation_id)?;
+        let user_config_dir = self.user_config_dir()?;
+        let outcome = memory::apply_memory_changes(
+            &config_dir,
+            &worktree_path,
+            &baseline,
+            &user_config_dir,
+            paths,
+            apply,
+        )?;
+        Ok(MemoryApplyResult {
+            conversation_id: conversation_id.to_string(),
+            isolation,
+            dry_run: !apply,
+            applied: apply,
+            files: outcome.files,
+            remaining: outcome.remaining,
+        })
+    }
+
+    /// Plans an import of user-global items into the conversation's isolated
+    /// config dir (shared-mode conversations cannot import).
+    pub fn import_plan(
+        &self,
+        conversation_id: &str,
+        source_dir: Option<&Path>,
+        options: &ImportOptions,
+    ) -> Result<ImportPlan> {
+        let isolation = self.conversation_isolation(conversation_id)?;
+        if isolation == IsolationMode::Shared {
+            return Err(BasakaError::Internal(
+                "import is not applicable in shared isolation mode; the conversation uses \
+                 the user's config dir directly"
+                    .into(),
+            ));
+        }
+        let dest_dir = config_dir_in(&self.inner.home, conversation_id)?;
+        let source = match source_dir {
+            Some(dir) => dir.to_path_buf(),
+            None => self.user_config_dir()?,
+        };
+        import::plan_import(&source, &dest_dir, options)
+    }
+
+    pub fn import_apply(
+        &self,
+        conversation_id: &str,
+        source_dir: Option<&Path>,
+        options: &ImportOptions,
+    ) -> Result<ImportReport> {
+        let plan = self.import_plan(conversation_id, source_dir, options)?;
+        import::apply_import(&plan)
+    }
+
     pub fn get_conversation(&self, conversation_id: &str) -> Result<Option<Conversation>> {
         self.inner.conversations.get_conversation(conversation_id)
     }
@@ -433,13 +633,17 @@ impl RunManager {
                 "unknown profile: {profile_id}"
             )));
         }
-        self.inner.conversations.create_conversation(
+        let conversation = self.inner.conversations.create_conversation(
             &self.inner.config.repo_id,
             kind,
             worktree_id,
             &provider_id,
             Some(profile_id),
-        )
+        )?;
+        // Capture the memory baseline at conversation creation (best effort;
+        // start_run also ensures it before spawning).
+        let _ = self.ensure_memory_baseline(&conversation);
+        Ok(conversation)
     }
 
     pub fn archive_conversation(&self, conversation_id: &str) -> Result<Conversation> {
@@ -501,6 +705,7 @@ impl RunManager {
                 model: None,
                 extra_args: Vec::new(),
                 env: BTreeMap::new(),
+                isolation: None,
             });
         }
         Err(BasakaError::Internal(format!(
@@ -559,8 +764,30 @@ impl RunManager {
             .conversation_profile(&conversation.id)?
             .unwrap_or_else(|| DEFAULT_CONVERSATION_PROFILE.to_string());
         let profile = self.resolve_profile(&profile_id, &conversation.provider_id)?;
-        let config_dir = config_dir_in(&self.inner.home, &conversation.id)?;
-        std::fs::create_dir_all(&config_dir)?;
+        let isolation = self.resolve_isolation(&profile);
+        let (config_dir, hook_settings_dir, memory_baseline) = match isolation {
+            IsolationMode::Isolated => {
+                let dir = config_dir_in(&self.inner.home, &conversation.id)?;
+                std::fs::create_dir_all(&dir)?;
+                let baseline = memory_baseline_in(&self.inner.home, &conversation.id)?;
+                (dir, None, Some(baseline))
+            }
+            IsolationMode::Shared => {
+                let shared = self.user_config_dir()?;
+                if !shared.is_dir() {
+                    return Err(BasakaError::Internal(format!(
+                        "shared Claude config dir does not exist: {}",
+                        shared.display()
+                    )));
+                }
+                let scratch = config_dir_in(&self.inner.home, &conversation.id)?;
+                std::fs::create_dir_all(&scratch)?;
+                (shared, Some(scratch), None)
+            }
+        };
+        if let Some(baseline) = &memory_baseline {
+            memory::ensure_baseline(&config_dir, &worktree_path, baseline)?;
+        }
 
         let resume_session_id = conversation.provider_session_id.clone();
         let new_session_id = if resume_session_id.is_none() {
@@ -590,6 +817,8 @@ impl RunManager {
             resume_session_id: resume_session_id.clone(),
             new_session_id: new_session_id.clone(),
             hook: hook_wiring.clone(),
+            isolation,
+            hook_settings_dir: hook_settings_dir.clone(),
         };
         let plan = self
             .inner
@@ -685,6 +914,10 @@ impl RunManager {
             run_id: run_id.clone(),
             conversation_id: conversation.id.clone(),
             worktree_id: worktree_id.clone(),
+            worktree_path: worktree_path.clone(),
+            config_dir: config_dir.clone(),
+            isolation,
+            memory_baseline,
             provider_id: conversation.provider_id.clone(),
             token,
             is_resume: resume_session_id.is_some(),
@@ -1183,6 +1416,33 @@ impl RunManager {
             }),
             None,
         );
+        if run.isolation == IsolationMode::Isolated {
+            if let Some(baseline) = &run.memory_baseline {
+                if let Ok(changes) =
+                    memory::list_memory_changes(&run.config_dir, &run.worktree_path, baseline)
+                {
+                    if !changes.is_empty() {
+                        let payload = EventPayload::MemoryChanged(MemoryChangedPayload {
+                            conversation_id: run.conversation_id.clone(),
+                            changes: changes
+                                .into_iter()
+                                .map(|change| MemoryChangedFile {
+                                    path: change.path,
+                                    kind: change.kind,
+                                })
+                                .collect(),
+                        });
+                        let _ = self.append_live_event(
+                            &mut st,
+                            run,
+                            EventSource::Engine,
+                            payload,
+                            None,
+                        );
+                    }
+                }
+            }
+        }
         if let Ok(Some(conversation)) = self
             .inner
             .conversations

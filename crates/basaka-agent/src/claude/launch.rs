@@ -6,7 +6,7 @@ use std::fmt;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use basaka_core::agent::AgentProfile;
+use basaka_core::agent::{AgentProfile, IsolationMode};
 use basaka_core::error::BasakaError;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
@@ -19,6 +19,9 @@ pub const CLAUDE_BIN_ENV: &str = "BASAKA_CLAUDE_BIN";
 
 /// Direct override for the user settings file whose `env` block is read.
 pub const USER_CLAUDE_SETTINGS_ENV: &str = "BASAKA_USER_CLAUDE_SETTINGS";
+
+/// Claude Code config directory override (isolates settings/transcripts).
+pub const CLAUDE_CONFIG_DIR_ENV: &str = "CLAUDE_CONFIG_DIR";
 
 /// Hook-only settings file passed via `--settings` under the config dir.
 pub const HOOK_SETTINGS_FILE: &str = "basaka-hooks.json";
@@ -95,11 +98,17 @@ impl fmt::Debug for ProviderEnv {
     }
 }
 
-/// Default path of the user Claude settings file: `~/.claude/settings.json`.
+/// Default path of the user Claude settings file: `<CLAUDE_CONFIG_DIR>/settings.json`
+/// when that variable is set, otherwise `~/.claude/settings.json`.
 pub fn default_user_settings_path() -> Option<PathBuf> {
     if let Some(override_path) = std::env::var_os(USER_CLAUDE_SETTINGS_ENV) {
         if !override_path.is_empty() {
             return Some(PathBuf::from(override_path));
+        }
+    }
+    if let Some(config_dir) = std::env::var_os(CLAUDE_CONFIG_DIR_ENV) {
+        if !config_dir.is_empty() {
+            return Some(PathBuf::from(config_dir).join(SETTINGS_FILE));
         }
     }
     #[cfg(windows)]
@@ -263,6 +272,13 @@ fn effective_session_args(ctx: &LaunchContext) -> Result<(Vec<String>, String), 
 /// Program selection: `profile.env["BASAKA_CLAUDE_BIN"]` (removed from child
 /// env) > `default_program`. Session selection: `resume_session_id` takes
 /// precedence over `new_session_id`; if neither is set a uuid v4 is generated.
+///
+/// Isolation: in `Isolated` mode the adapter writes `<config_dir>/settings.json`
+/// (provider env) and `<config_dir>/.claude.json` (trust seed) and the hook
+/// settings file into `config_dir`. In `Shared` mode `config_dir` is the
+/// user's real Claude config dir and is never written; hook settings go to
+/// `hook_settings_dir` (required when hook wiring is present) and provider env
+/// is injected dynamically into the child environment only.
 pub(crate) fn build_claude_launch(
     default_program: &Path,
     user_settings_path_override: Option<&Path>,
@@ -277,7 +293,10 @@ pub(crate) fn build_claude_launch(
         .map(PathBuf::from)
         .unwrap_or_else(|| default_program.to_path_buf());
 
-    std::fs::create_dir_all(&ctx.config_dir)?;
+    let isolated = ctx.isolation == IsolationMode::Isolated;
+    if isolated {
+        std::fs::create_dir_all(&ctx.config_dir)?;
+    }
     let settings_path = user_settings_path_override
         .map(Path::to_path_buf)
         .or_else(default_user_settings_path);
@@ -285,13 +304,28 @@ pub(crate) fn build_claude_launch(
         Some(path) => read_provider_env(path)?,
         None => ProviderEnv::default(),
     };
-    write_provider_settings(&ctx.config_dir, &provider_env)?;
-    ensure_trust_seed(&ctx.config_dir, &ctx.worktree_path)?;
+    if isolated {
+        write_provider_settings(&ctx.config_dir, &provider_env)?;
+        ensure_trust_seed(&ctx.config_dir, &ctx.worktree_path)?;
+    }
 
     args.extend(profile.extra_args.iter().cloned());
     if let Some(hook) = &ctx.hook {
         validate_hook_command(&hook.command)?;
-        let hook_settings_path = ctx.config_dir.join(HOOK_SETTINGS_FILE);
+        let settings_dir = if isolated {
+            ctx.config_dir.clone()
+        } else {
+            match &ctx.hook_settings_dir {
+                Some(dir) => dir.clone(),
+                None => {
+                    return Err(BasakaError::Internal(
+                        "shared config mode requires hook_settings_dir for hook settings".into(),
+                    ))
+                }
+            }
+        };
+        std::fs::create_dir_all(&settings_dir)?;
+        let hook_settings_path = settings_dir.join(HOOK_SETTINGS_FILE);
         let body = build_hook_settings(hook);
         std::fs::write(&hook_settings_path, serde_json::to_vec_pretty(&body)?)?;
         args.push("--settings".to_string());

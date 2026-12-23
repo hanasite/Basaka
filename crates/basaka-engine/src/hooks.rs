@@ -62,12 +62,20 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 /// Build the hook command string for an executable path.
 ///
-/// The command contains no double quotes because Claude Code executes hook
-/// commands through PowerShell on Windows (probe sec. 4.2).
+/// The command contains no double quotes because Claude Code may execute hook
+/// commands through PowerShell on Windows (probe sec. 4.2). Windows paths are
+/// normalized to forward slashes so the command also works when Claude Code
+/// runs hooks through a POSIX shell (Git Bash/MSYS), which treats backslashes
+/// as escape characters.
 /// [pending verification] paths containing spaces use PowerShell `& '...'`
 /// quoting on Windows and POSIX single quotes elsewhere.
 pub fn hook_command_for(program: &Path) -> Result<String> {
-    let raw = program.to_string_lossy();
+    let raw_owned = program.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    let raw = raw_owned.replace('\\', "/");
+    #[cfg(not(windows))]
+    let raw = raw_owned;
+    let raw = raw.as_str();
     let command = if raw.contains(char::is_whitespace) {
         #[cfg(windows)]
         {
@@ -366,6 +374,16 @@ mod tests {
         let explicit = resolve_hook_command(Some("basaka-hook hook-forward")).unwrap();
         assert_eq!(explicit, "basaka-hook hook-forward");
         assert!(resolve_hook_command(Some("\"bad\" command")).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hook_command_normalizes_windows_path_separators() {
+        let command = hook_command_for(Path::new(r"C:\tools\basaka-hook.exe")).unwrap();
+        assert_eq!(command, "C:/tools/basaka-hook.exe hook-forward");
+        let spaced = hook_command_for(Path::new(r"C:\my tools\basaka-hook.exe")).unwrap();
+        assert!(spaced.contains("C:/my tools/basaka-hook.exe"));
+        assert!(!spaced.contains('\\'));
     }
 
     #[test]

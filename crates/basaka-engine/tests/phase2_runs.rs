@@ -9,9 +9,9 @@ use std::time::Duration;
 use basaka_agent::claude::ClaudeAdapter;
 use basaka_agent::{ManualClock, DEFAULT_SILENCE_THRESHOLD};
 use basaka_core::agent::{
-    AgentProfile, ConversationKind, ConversationState, ObservationLevel, RunState,
+    AgentProfile, ConversationKind, ConversationState, IsolationMode, ObservationLevel, RunState,
 };
-use basaka_core::event::{EventEnvelope, EventPayload};
+use basaka_core::event::{EventEnvelope, EventPayload, MemoryChangeKind};
 use basaka_engine::pty::OUTPUT_RING_BYTES;
 use basaka_engine::{EventStore, HookIngestError, RunManager, RunManagerConfig};
 
@@ -117,6 +117,7 @@ fn harness(
             model: None,
             extra_args: Vec::new(),
             env: profile_env,
+            isolation: None,
         },
     );
     config.initial_hook_base_url = Some("http://127.0.0.1:9/hook".into());
@@ -1377,4 +1378,238 @@ async fn hooks_unavailable_emits_initial_degraded() {
 #[tokio::test]
 async fn default_silence_threshold_is_two_minutes() {
     assert_eq!(DEFAULT_SILENCE_THRESHOLD, Duration::from_secs(120));
+}
+
+fn snapshot_tree(root: &Path) -> BTreeMap<String, Vec<u8>> {
+    fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(base, &path, out);
+            } else {
+                let rel = path
+                    .strip_prefix(base)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.insert(rel, std::fs::read(&path).unwrap());
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+fn shared_dir_for(repo_root: &Path) -> PathBuf {
+    repo_root.parent().unwrap().join("user-claude")
+}
+
+fn prepare_shared_dir(shared: &Path) {
+    std::fs::create_dir_all(shared).unwrap();
+    std::fs::write(
+        shared.join("settings.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "env": {"ANTHROPIC_AUTH_TOKEN": "existing-user-token"},
+            "theme": "dark"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn shared_isolation_config_flag_never_writes_user_config_dir() {
+    let h = harness(
+        "shared-config",
+        &[("FAKE_AGENT_MODE", "interactive")],
+        |config, repo_root| {
+            let shared = shared_dir_for(repo_root);
+            prepare_shared_dir(&shared);
+            config.isolation = IsolationMode::Shared;
+            config.user_config_dir = Some(shared);
+            config.transcript_poll_interval = None;
+            config.stop_grace = Duration::from_millis(300);
+        },
+    );
+    let manager = &h.manager;
+    let shared = shared_dir_for(&h.repo_root);
+    let before = snapshot_tree(&shared);
+
+    let conversation = manager
+        .create_conversation(ConversationKind::Top, None, None, None)
+        .unwrap();
+    let run = manager.start_run(&conversation.id).await.unwrap();
+    let env = read_env_file(&h.env_dir).await;
+    assert_eq!(
+        env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+        Some(shared.to_string_lossy().as_ref())
+    );
+    let scratch = h
+        .home
+        .join("conversations")
+        .join(&conversation.id)
+        .join("claude");
+    assert!(scratch.join("basaka-hooks.json").is_file());
+    assert_eq!(snapshot_tree(&shared), before);
+    assert!(!shared.join(".claude.json").exists());
+    assert!(!shared.join("basaka-hooks.json").exists());
+    assert!(!scratch.join("settings.json").exists());
+
+    // Shared memory lives in the user area: no baseline/diff/apply/import.
+    let changes = manager.memory_list_changes(&conversation.id).unwrap();
+    assert_eq!(changes.isolation, IsolationMode::Shared);
+    assert!(changes.changed.is_empty());
+    assert!(manager
+        .memory_apply_to_user(&conversation.id, &["MEMORY.md".to_string()], false)
+        .is_err());
+    assert!(manager
+        .import_plan(
+            &conversation.id,
+            None,
+            &basaka_engine::ImportOptions::default()
+        )
+        .is_err());
+    assert!(!h
+        .home
+        .join("conversations")
+        .join(&conversation.id)
+        .join("memory-baseline.json")
+        .exists());
+
+    manager.stop_run(&run.id).await.unwrap();
+    assert_eq!(snapshot_tree(&shared), before);
+}
+
+#[tokio::test]
+async fn shared_isolation_profile_flag_overrides_isolated_config() {
+    let h = harness(
+        "shared-profile",
+        &[("FAKE_AGENT_MODE", "interactive")],
+        |config, repo_root| {
+            let shared = shared_dir_for(repo_root);
+            prepare_shared_dir(&shared);
+            config.user_config_dir = Some(shared);
+            config.isolation = IsolationMode::Isolated;
+            config.profiles.get_mut("claude-default").unwrap().isolation =
+                Some(IsolationMode::Shared);
+            config.transcript_poll_interval = None;
+            config.stop_grace = Duration::from_millis(300);
+        },
+    );
+    let manager = &h.manager;
+    let shared = shared_dir_for(&h.repo_root);
+    let before = snapshot_tree(&shared);
+    let conversation = manager
+        .create_conversation(ConversationKind::Top, None, None, None)
+        .unwrap();
+    assert_eq!(
+        manager.conversation_isolation(&conversation.id).unwrap(),
+        IsolationMode::Shared
+    );
+    let run = manager.start_run(&conversation.id).await.unwrap();
+    let env = read_env_file(&h.env_dir).await;
+    assert_eq!(
+        env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+        Some(shared.to_string_lossy().as_ref())
+    );
+    assert_eq!(snapshot_tree(&shared), before);
+    manager.stop_run(&run.id).await.unwrap();
+}
+
+#[tokio::test]
+async fn memory_baseline_event_list_and_apply_to_user() {
+    let h = harness(
+        "memory",
+        &[("FAKE_AGENT_MODE", "interactive")],
+        |config, repo_root| {
+            let user_claude = repo_root.parent().unwrap().join("user-claude");
+            std::fs::create_dir_all(&user_claude).unwrap();
+            config.user_config_dir = Some(user_claude);
+            config.transcript_poll_interval = None;
+            config.stop_grace = Duration::from_millis(300);
+        },
+    );
+    let manager = &h.manager;
+    let user_claude = shared_dir_for(&h.repo_root);
+    let conversation = manager
+        .create_conversation(ConversationKind::Top, None, None, None)
+        .unwrap();
+    let slug = basaka_agent::cwd_slug(&h.repo_root.to_string_lossy());
+    let config_dir = h
+        .home
+        .join("conversations")
+        .join(&conversation.id)
+        .join("claude");
+    let memory_dir = config_dir.join("projects").join(&slug).join("memory");
+    std::fs::create_dir_all(&memory_dir).unwrap();
+    std::fs::write(memory_dir.join("pending.md"), "memory body").unwrap();
+    assert!(
+        manager
+            .memory_list_changes(&conversation.id)
+            .unwrap()
+            .changed
+            .len()
+            == 1
+    );
+
+    let run = manager.start_run(&conversation.id).await.unwrap();
+    let _env = read_env_file(&h.env_dir).await;
+    manager.stop_run(&run.id).await.unwrap();
+
+    let events = events_all(manager);
+    let memory_event = events
+        .iter()
+        .find_map(|event| match &event.payload {
+            EventPayload::MemoryChanged(payload) if payload.conversation_id == conversation.id => {
+                Some(payload)
+            }
+            _ => None,
+        })
+        .expect("memory.changed event on run end");
+    assert_eq!(memory_event.changes.len(), 1);
+    assert_eq!(memory_event.changes[0].path, "pending.md");
+    assert_eq!(memory_event.changes[0].kind, MemoryChangeKind::Added);
+    let event_json = serde_json::to_string(&events).unwrap();
+    assert!(!event_json.contains("memory body"));
+
+    let changes = manager.memory_list_changes(&conversation.id).unwrap();
+    assert_eq!(changes.isolation, IsolationMode::Isolated);
+    assert_eq!(changes.slug, slug);
+    assert_eq!(changes.changed.len(), 1);
+    assert_eq!(changes.changed[0].path, "pending.md");
+
+    let paths = vec!["pending.md".to_string()];
+    let dry = manager
+        .memory_apply_to_user(&conversation.id, &paths, false)
+        .unwrap();
+    assert!(dry.dry_run);
+    assert!(!dry.applied);
+    assert_eq!(dry.files.len(), 1);
+    assert_eq!(dry.remaining.len(), 1);
+    let user_file = user_claude
+        .join("projects")
+        .join(&slug)
+        .join("memory")
+        .join("pending.md");
+    assert!(!user_file.exists());
+
+    let applied = manager
+        .memory_apply_to_user(&conversation.id, &paths, true)
+        .unwrap();
+    assert!(applied.applied);
+    assert!(!applied.dry_run);
+    assert!(applied.remaining.is_empty());
+    assert_eq!(std::fs::read_to_string(&user_file).unwrap(), "memory body");
+    assert!(manager
+        .memory_list_changes(&conversation.id)
+        .unwrap()
+        .changed
+        .is_empty());
+    assert!(manager
+        .memory_apply_to_user(&conversation.id, &paths, false)
+        .is_err());
 }

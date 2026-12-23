@@ -4,20 +4,35 @@
 use std::io::Write;
 use std::path::PathBuf;
 
+use basaka_core::agent::IsolationMode;
 use basaka_core::{BasakaError, Result};
-use basaka_engine::{load_or_create_token, resolve_token_file, start_server, RepoService};
+use basaka_engine::{
+    load_or_create_token, resolve_token_file, start_server, RepoService, BASAKA_ISOLATION_ENV,
+};
 use serde_json::json;
 
 struct Cli {
     repo: Option<PathBuf>,
     port: u16,
     token_file: Option<PathBuf>,
+    isolation: Option<IsolationMode>,
+}
+
+fn parse_isolation(raw: &str) -> Result<IsolationMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "isolated" | "a" => Ok(IsolationMode::Isolated),
+        "shared" | "b" => Ok(IsolationMode::Shared),
+        other => Err(BasakaError::Internal(format!(
+            "invalid --isolation value: {other} (expected isolated|shared)"
+        ))),
+    }
 }
 
 fn parse_args() -> Result<Cli> {
     let mut repo = None;
     let mut port = 0u16;
     let mut token_file = None;
+    let mut isolation = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -41,9 +56,15 @@ fn parse_args() -> Result<Cli> {
                     .ok_or_else(|| BasakaError::Internal("--token-file requires a path".into()))?;
                 token_file = Some(PathBuf::from(value));
             }
+            "--isolation" => {
+                let value = args.next().ok_or_else(|| {
+                    BasakaError::Internal("--isolation requires isolated|shared".into())
+                })?;
+                isolation = Some(parse_isolation(&value)?);
+            }
             "--help" | "-h" => {
                 println!(
-                    "usage: basaka-engine [--repo <path>] [--port <port>] [--token-file <path>]"
+                    "usage: basaka-engine [--repo <path>] [--port <port>] [--token-file <path>] [--isolation isolated|shared]"
                 );
                 std::process::exit(0);
             }
@@ -54,11 +75,19 @@ fn parse_args() -> Result<Cli> {
         repo,
         port,
         token_file,
+        isolation,
     })
 }
 
 async fn run() -> Result<()> {
     let cli = parse_args()?;
+    if let Some(isolation) = cli.isolation {
+        let value = match isolation {
+            IsolationMode::Isolated => "isolated",
+            IsolationMode::Shared => "shared",
+        };
+        std::env::set_var(BASAKA_ISOLATION_ENV, value);
+    }
     let token_path = resolve_token_file(cli.token_file.as_deref())?;
     let token = load_or_create_token(&token_path)?;
 

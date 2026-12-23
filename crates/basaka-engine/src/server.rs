@@ -1041,6 +1041,115 @@ async fn dispatch(
                 .map_err(RpcCallError::basaka)?;
             to_value(&sessions)
         }
+        "memory.list_changes" => {
+            #[derive(Deserialize)]
+            struct Params {
+                conversation_id: String,
+            }
+            let params = parse_params::<RepoParams<Params>>(params)?;
+            let service = require_service(state).await?;
+            check_repo_id(&service, params.repo_id.as_deref())?;
+            let manager = service.run_manager();
+            let conversation_id = params.params.conversation_id;
+            if manager
+                .get_conversation(&conversation_id)
+                .map_err(RpcCallError::basaka)?
+                .is_none()
+            {
+                return Err(RpcCallError::bad(
+                    "INVALID_PARAMS",
+                    format!("unknown conversation_id: {conversation_id}"),
+                ));
+            }
+            let changes = manager
+                .memory_list_changes(&conversation_id)
+                .map_err(RpcCallError::basaka)?;
+            to_value(&changes)
+        }
+        "memory.apply_to_user" => {
+            #[derive(Deserialize)]
+            struct Params {
+                conversation_id: String,
+                paths: Vec<String>,
+                #[serde(default)]
+                apply: bool,
+            }
+            let params = parse_params::<RepoParams<Params>>(params)?;
+            let service = require_service(state).await?;
+            check_repo_id(&service, params.repo_id.as_deref())?;
+            let manager = service.run_manager();
+            let conversation_id = params.params.conversation_id;
+            if manager
+                .get_conversation(&conversation_id)
+                .map_err(RpcCallError::basaka)?
+                .is_none()
+            {
+                return Err(RpcCallError::bad(
+                    "INVALID_PARAMS",
+                    format!("unknown conversation_id: {conversation_id}"),
+                ));
+            }
+            if params.params.paths.is_empty() {
+                return Err(RpcCallError::bad(
+                    "INVALID_PARAMS",
+                    "paths must contain at least one memory file",
+                ));
+            }
+            let result = manager
+                .memory_apply_to_user(&conversation_id, &params.params.paths, params.params.apply)
+                .map_err(RpcCallError::basaka)?;
+            to_value(&result)
+        }
+        "import.plan" | "import.apply" => {
+            let apply = method == "import.apply";
+            #[derive(Deserialize)]
+            struct Params {
+                conversation_id: String,
+                #[serde(default)]
+                source_dir: Option<String>,
+                #[serde(default = "default_true")]
+                include_claude_md: bool,
+                #[serde(default = "default_true")]
+                include_skills: bool,
+                #[serde(default = "default_true")]
+                include_settings: bool,
+                #[serde(default)]
+                include_hooks: bool,
+            }
+            let params = parse_params::<RepoParams<Params>>(params)?;
+            let service = require_service(state).await?;
+            check_repo_id(&service, params.repo_id.as_deref())?;
+            let manager = service.run_manager();
+            let conversation_id = params.params.conversation_id;
+            if manager
+                .get_conversation(&conversation_id)
+                .map_err(RpcCallError::basaka)?
+                .is_none()
+            {
+                return Err(RpcCallError::bad(
+                    "INVALID_PARAMS",
+                    format!("unknown conversation_id: {conversation_id}"),
+                ));
+            }
+            let options = crate::import::ImportOptions {
+                include_claude_md: params.params.include_claude_md,
+                include_skills: params.params.include_skills,
+                include_settings: params.params.include_settings,
+                include_hooks: params.params.include_hooks,
+            };
+            let source = params.params.source_dir.map(PathBuf::from);
+            if apply {
+                let report = manager
+                    .import_apply(&conversation_id, source.as_deref(), &options)
+                    .map_err(RpcCallError::basaka)?;
+                to_value(&report)
+            } else {
+                let plan = manager
+                    .import_plan(&conversation_id, source.as_deref(), &options)
+                    .map_err(RpcCallError::basaka)?;
+                to_value(&plan)
+            }
+        }
         "events.subscribe" => {
             #[derive(Deserialize)]
             struct Params {
@@ -1074,6 +1183,10 @@ async fn dispatch(
 
 fn default_graph_limit() -> usize {
     100
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_approved_by() -> String {

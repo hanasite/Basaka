@@ -83,8 +83,8 @@ v0.1 验收主场景（端到端）：
 - Claude Code adapter：检测/版本、启动（argv）、hook 安装器（写入并管理归属、可卸载）、transcript 解析器、PTY 状态兜底；
 - PTY 会话管理：spawn、输入输出、resize、终止（进程树）；
 - Conversation / Session / Run 生命周期：新建、resume、结束、崩溃检测；
-- 会话隔离 A 模式（独立配置目录/`--settings`）+ `basaka import`；B 模式兜底；
-- 内存/记忆变更检测（最小版：列出被 agent 修改的 memory/记忆文件作为待审变更）[v0.1 可降级为仅记录]；
+- 会话隔离 A 模式（独立配置目录/`--settings`）+ `basaka import`；B 模式兜底（profile/引擎 `isolation: shared`，不写用户真实配置目录）；
+- 内存/记忆变更检测（最小版：列出被 agent 修改的 memory/记忆文件作为待审变更；run 结束发 `memory.changed`，`memory.list_changes` / `memory.apply_to_user` dry-run + 显式写回；UI Phase 3）[v0.1 仅 JSON/RPC]；
 - 观测等级标注与 `session.observation_degraded/recovered`；
 - PTY 输出通道（xterm 用）与 `session.output` 节流。
 
@@ -92,9 +92,10 @@ v0.1 验收主场景（端到端）：
 - `basaka-agent`：适配层与 Claude adapter；`basaka-hook`：本地 hook 回调服务；`basaka-engine`：Run 调度与 PTY；`basaka-core`：事件与状态机。
 
 **API / 数据结构**
-- engine RPC：`conversation.create/list/archive`、`run.start/stop/resume/attach`、`run.input`、`run.resize`、`session.list`；PTY 字节流走独立二进制/文本 WS 通道（与事件流分离，避免阻塞）；
-- 事件：EVENT_SPEC §3.4 全集；
-- 数据：DOMAIN_MODEL §2.6、2.7；ObservationLevel 枚举。
+- engine RPC：`conversation.create/list/archive`、`run.start/stop/resume/attach`、`run.input`、`run.resize`、`session.list`、`memory.list_changes`、`memory.apply_to_user`、`import.plan/apply`；PTY 字节流走独立二进制/文本 WS 通道（与事件流分离，避免阻塞）；
+- CLI：`basaka import --conversation <id>`（默认 dry-run 列表，`--apply` 写入；`--include-hooks` 可选；`env` 始终排除）；`basaka-engine --isolation isolated|shared`；
+- 事件：EVENT_SPEC §3.4 全集（含 `memory.changed`）；
+- 数据：DOMAIN_MODEL §2.6、2.7；ObservationLevel 枚举；`AgentProfile.isolation`。
 
 **测试用例**
 - adapter 单元：hook payload 夹具归一化（录制真实 Claude Code hook 事件）、transcript 夹具增量解析、PTY 标题模式解析；
@@ -253,8 +254,8 @@ Phase 1 (git+worktree) ──▶ Phase 2 (adapter+pty+session) ──▶ Phase 3
 ## 5. 待实测清单（汇总）
 
 - git 版本与 `merge-tree --write-tree` 行为（GIT_ENGINE_SPEC §11）；
-- Claude Code CLI：配置目录、`--settings`、resume 参数、hook 字段与安装形态、transcript 位置与格式；
+- Claude Code CLI：Phase 2 探针已实测配置目录、`--settings`、resume 参数、hook 字段与安装形态、transcript 位置与格式（见 docs/spikes/2026-12-23-claude-code-probe.md）；剩余 `[pending verification]` 见 docs/PHASE2_NOTES.md；
 - engine 常驻策略与关闭 Desktop 后行为；
 - 前端渲染与性能预算；
-- 平台进程树终止、文件监听、长路径、编码；
+- 平台进程树终止（Job Object）、文件监听、长路径、编码；
 - 边界仓库行为。

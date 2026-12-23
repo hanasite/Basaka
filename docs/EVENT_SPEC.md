@@ -91,7 +91,8 @@
 | `session.resumed` | `{conversation_id, provider_session_id, run_id}` |
 | `session.observation_degraded` | `{run_id, from: ObservationLevel, to: ObservationLevel, reason}` |
 | `session.observation_recovered` | `{run_id, from, to}` |
-| `session.output` | `{run_id, text_excerpt, truncated: bool}`（节流，≤ 4/s 或仅状态行 [待确认]） |
+| `session.output` | `{run_id, text_excerpt, truncated: bool}`（节流 250ms ≤ 4/s；摘要 ≤ 4000 字符；待发缓冲上限 32 KiB） |
+| `memory.changed` | `{conversation_id, changes: [{path, kind: "added"|"modified"}]}`（run 结束时对比 auto-memory 基线的待审变更；不含文件内容；删除不列出） |
 
 ### 3.5 MergeGate
 | type | payload |
@@ -163,6 +164,10 @@ CREATE INDEX ix_events_repo_seq ON events(repo_id, seq);
 
 - 降级条件（示例）：FullHook 沉默超过阈值（默认 120s 且 run 仍活跃）或 hook 安装失败 → 发 `session.observation_degraded{from: FullHook, to: Transcript|PtyTitle}`；高优先级通道恢复后发 `session.observation_recovered` [待实测 hook 沉默与恢复判定]。
 - 适配层原始 payload（如 Claude hook 事件 JSON）归一化为上述 event payload；原始事件可保存在 `raw_events` 表用于调试（v0.1 可仅 debug 开关开启）。
+- `memory.changed` 由引擎在 run 退出时对比隔离配置目录下
+  `projects/<cwd-slug>/memory/` 与基线产生（`source: engine`），只在存在
+  added/modified 时追加；确认写回用户区域由 `memory.apply_to_user` RPC 完成（不产生事件）。
+  shared 隔离模式（B）无基线，不产生该事件。
 
 ## 7. 订阅、重放与丢失
 
