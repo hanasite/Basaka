@@ -197,6 +197,28 @@ Cargo workspace 建议：`crates/basaka-core`（事件模型）、`crates/basaka
 - **VSCode 扩展形态**：扩展启动/连接本地 engine，用 `WebviewPanel` 加载同一套 Web 前端；git worktree 操作与终端会话由扩展侧或 engine 侧统一处理。v1 不实现扩展，但目录结构与接口按此约束设计（禁止 `@tauri-apps/api` 出现在 UI 核心代码中）。
 - 终端渲染：桌面端用 xterm.js + engine 侧 PTY WebSocket；VSCode 端终端可复用 webview 内 xterm.js，或调用 VSCode 终端 API（待定）。
 
+### 9.8 会话模型（草案）
+日常有两种开发方式：
+1. 单线程开发：手动切换 HEAD 和分支；
+2. 主对话 + 子代理（不显式加子代理也可归此类）。
+
+用户对子代理的态度：子代理会话通常不可见、用完即弃（如 Claude Code），不需要作为独立单元管理。分支上常驻的是"该分支的主对话"，子代理由它内部自行拉起。
+
+会话分两类实体：
+- **顶层会话（人机接口）**：用户直接对话的对象（平时用的主对话）。职责是理解需求、拆任务、派给分支会话；轻量改动可直接在顶层会话改（监工亲自下场）。大改动/多分支：由顶层会话拉起分支会话，或像 CC ultracode 模式那样自行扩展子代理。
+- **分支会话（lane session）**：绑定到一条轨道/worktree 的主对话，可被复用（resume）。分支会话内部可再拉起子代理，子代理不作为轨道，仅在需要时作为父节点下可展开项展示（依赖 hook）。
+- **子代理**：运行时内部概念，用完即弃，不持久化为 Basaka 单元。
+
+手动改动入口：人主动在某个分支做小改动时，可选「复用该分支上一次的分支会话」或「让顶层会话直接改」或「新建会话」。
+
+会话隔离（防止污染日常对话）：
+- 原则：Basaka 管理的会话不能和用户日常会话混在一起（例如手动拉起的 agent 在日常会话区留下一堆会话）。
+- 方案候选：
+  - A. Basaka 自维护会话目录：通过 provider 配置目录覆盖（如 Claude Code 的 `CLAUDE_CONFIG_DIR`）或注入 `--settings` 把 hooks/配置与会话存到仓库外或 `.basaka/` 下；风险是要确认登录态/凭据是否受影响，需实测。
+  - B. 共用日常配置，靠 worktree cwd 隔离（Claude Code 按 cwd 归档会话，worktree 路径不同天然分开）；代价是 Basaka 管理的会话仍会出现在该 worktree 的 resume 列表里。
+- 倾向：默认 A（Basaka 自己的会话区），可选附着/导入用户已有会话作为顶层入口。
+- session id 由 Basaka 记录（provider session id、lane、类型），支持 `resume <id>` 复用。
+
 ## 10. 参考
 
 - Orca: https://orca.dev/docs/cli/orchestration
