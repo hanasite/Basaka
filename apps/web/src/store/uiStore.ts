@@ -13,6 +13,7 @@ export type RunStreamEvent =
 export interface UiState {
   connection: ConnectionState;
   selectedWorktreeId: string | null;
+  selectedConversationId: string | null;
   sidebarTab: SidebarTab;
   lastError: string | null;
   resyncCount: number;
@@ -21,6 +22,7 @@ export interface UiState {
 
   setConnection(connection: ConnectionState): void;
   selectWorktree(worktreeId: string | null): void;
+  selectConversation(conversationId: string | null): void;
   setSidebarTab(tab: SidebarTab): void;
   setLastError(error: string | null): void;
   incrementResyncCount(): void;
@@ -31,6 +33,7 @@ export interface UiState {
 const initialState = {
   connection: 'disconnected' as ConnectionState,
   selectedWorktreeId: null as string | null,
+  selectedConversationId: null as string | null,
   sidebarTab: 'commit' as SidebarTab,
   lastError: null as string | null,
   resyncCount: 0,
@@ -42,6 +45,7 @@ export const useUiStore = create<UiState>()((set) => ({
   ...initialState,
   setConnection: (connection) => set({ connection }),
   selectWorktree: (selectedWorktreeId) => set({ selectedWorktreeId }),
+  selectConversation: (selectedConversationId) => set({ selectedConversationId }),
   setSidebarTab: (sidebarTab) => set({ sidebarTab }),
   setLastError: (lastError) => set({ lastError }),
   incrementResyncCount: () => set((state) => ({ resyncCount: state.resyncCount + 1 })),

@@ -1,5 +1,6 @@
 import { GraphCanvas } from './components/GraphCanvas';
 import { StatusBar } from './components/StatusBar';
+import { Sidebar } from './components/Sidebar';
 import type { EngineController } from './store/engineController';
 
 export interface AppProps {
@@ -12,10 +13,7 @@ export function App({ controller }: AppProps = {}) {
       <StatusBar controller={controller} />
       <main className="app-main">
         <GraphCanvas />
-        <aside className="sidebar" aria-label="Sidebar">
-          <h2>Sidebar</h2>
-          <p>Select a commit to inspect it.</p>
-        </aside>
+        <Sidebar />
       </main>
     </div>
   );
