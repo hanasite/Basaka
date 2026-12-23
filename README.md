@@ -1,0 +1,10 @@
+# Basaka
+
+以一个横向可拖动的 git 提交图为主界面，把分支、工作区、AI agent 会话、任务与消息都钉在同一条轨道上的开源桌面工具。
+
+- 目标用户：同时推进多条分支、用多个 agent 并行开发的单人开发者与小团队
+- 定位：面向社区的开源产品（v1 先跑通核心闭环）
+
+设计文档：[docs/superpowers/specs/2026-12-23-basaka-design.md](docs/superpowers/specs/2026-12-23-basaka-design.md)
+
+（状态：头脑风暴阶段，设计尚未定稿。）
