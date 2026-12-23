@@ -14,6 +14,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
 use axum::http::header::{AUTHORIZATION, HOST, ORIGIN};
 use axum::http::{HeaderMap, StatusCode};
@@ -21,21 +22,27 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use basaka_core::agent::ConversationKind;
+use basaka_core::event::EventEnvelope;
 use basaka_core::lane::LaneDisplayConfig;
 use basaka_core::merge::MergeStrategy;
 use basaka_core::worktree::{ScanTrigger, WorktreeBranch, WorktreeCreateSpec};
 use basaka_core::{BasakaError, Result};
 use basaka_git::DiffScope;
+use base64::Engine as _;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tokio::sync::broadcast;
 use tokio::sync::RwLock;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::hooks::HookIngestError;
+use crate::runs::RunOutputChunk;
 use crate::service::RepoService;
 use crate::watcher::RepoWatcher;
+use crate::ws::protocol::{ClientMessage, ServerMessage};
+use crate::ws::{replay_decision, ReplayDecision};
 
 pub const DEFAULT_EVENT_LIMIT: usize = 100;
 pub const MAX_EVENT_LIMIT: usize = 1000;
@@ -137,6 +144,7 @@ pub async fn start_server(
         .route("/rpc", post(rpc_handler))
         .route("/events", get(events_handler))
         .route("/hook", post(hook_handler))
+        .route("/ws", get(ws_handler))
         .with_state(state);
 
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1370,6 +1378,426 @@ fn parse_query_usize(raw: Option<&String>) -> std::result::Result<Option<usize>,
             .parse::<usize>()
             .map(Some)
             .map_err(|_| format!("invalid limit: {value}")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WebSocket gateway (`GET /ws`)
+// ---------------------------------------------------------------------------
+
+/// Events fetched per replay page when serving `subscribe`.
+const WS_EVENT_BATCH: usize = 1000;
+
+async fn ws_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    if !host_allowed(&headers, state.port) {
+        return forbidden("Host header is not a loopback address for this server");
+    }
+    if !origin_allowed(&headers, state.port) {
+        return forbidden("Origin header is not allowed");
+    }
+    let header_token_ok = bearer_token(&headers)
+        .map(|token| constant_time_eq(token.as_bytes(), state.token.as_bytes()))
+        .unwrap_or(false);
+    let query_token_ok = query
+        .get("token")
+        .map(|token| constant_time_eq(token.as_bytes(), state.token.as_bytes()))
+        .unwrap_or(false);
+    if !header_token_ok && !query_token_ok {
+        return unauthorized();
+    }
+    upgrade.on_upgrade(move |socket| async move {
+        WsSession::new(state, socket).run().await;
+    })
+}
+
+async fn latest_seq_for(service: &RepoService) -> i64 {
+    service
+        .run_blocking(|service| service.store().latest_seq())
+        .await
+        .unwrap_or(0)
+}
+
+/// Wait for the next broadcast item, or never resolve when unsubscribed.
+async fn recv_broadcast<T: Clone>(
+    rx: &mut Option<broadcast::Receiver<T>>,
+) -> Option<std::result::Result<T, broadcast::error::RecvError>> {
+    match rx {
+        Some(receiver) => Some(receiver.recv().await),
+        None => std::future::pending().await,
+    }
+}
+
+struct WsSession {
+    state: Arc<AppState>,
+    socket: WebSocket,
+    event_rx: Option<broadcast::Receiver<EventEnvelope>>,
+    last_sent_seq: i64,
+    output_rx: Option<broadcast::Receiver<RunOutputChunk>>,
+    output_repo_id: Option<String>,
+    /// Followed run id -> lowest `end_offset` not yet covered by its snapshot.
+    followed: HashMap<String, u64>,
+}
+
+impl WsSession {
+    fn new(state: Arc<AppState>, socket: WebSocket) -> Self {
+        Self {
+            state,
+            socket,
+            event_rx: None,
+            last_sent_seq: 0,
+            output_rx: None,
+            output_repo_id: None,
+            followed: HashMap::new(),
+        }
+    }
+
+    async fn current_service(state: &Arc<AppState>) -> Option<RepoService> {
+        state
+            .service
+            .read()
+            .await
+            .as_ref()
+            .map(|open| open.service.clone())
+    }
+
+    async fn send(&mut self, message: ServerMessage) -> bool {
+        let Ok(text) = serde_json::to_string(&message) else {
+            return false;
+        };
+        self.socket.send(Message::Text(text)).await.is_ok()
+    }
+
+    async fn send_error(&mut self, code: &str, message: impl Into<String>) -> bool {
+        self.send(ServerMessage::error(code, message)).await
+    }
+
+    async fn run(mut self) {
+        let latest_seq = match Self::current_service(&self.state).await {
+            Some(service) => latest_seq_for(&service).await,
+            None => 0,
+        };
+        if !self.send(ServerMessage::Hello { latest_seq }).await {
+            return;
+        }
+        loop {
+            tokio::select! {
+                message = self.socket.recv() => {
+                    match message {
+                        Some(Ok(Message::Text(text))) => {
+                            if !self.handle_client_text(&text).await {
+                                break;
+                            }
+                        }
+                        Some(Ok(Message::Binary(_))) => {
+                            if !self
+                                .send_error("INVALID_MESSAGE", "binary frames are not supported")
+                                .await
+                            {
+                                break;
+                            }
+                        }
+                        Some(Ok(Message::Close(_))) | None => break,
+                        Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                        Some(Err(_)) => break,
+                    }
+                }
+                event = recv_broadcast(&mut self.event_rx) => {
+                    if let Some(result) = event {
+                        if !self.handle_event_broadcast(result).await {
+                            break;
+                        }
+                    }
+                }
+                chunk = recv_broadcast(&mut self.output_rx) => {
+                    if let Some(result) = chunk {
+                        if !self.handle_output_broadcast(result).await {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn handle_client_text(&mut self, text: &str) -> bool {
+        let message: ClientMessage = match serde_json::from_str(text) {
+            Ok(message) => message,
+            Err(err) => {
+                return self
+                    .send_error("INVALID_MESSAGE", format!("invalid message: {err}"))
+                    .await;
+            }
+        };
+        match message {
+            ClientMessage::Ping => self.send(ServerMessage::Pong).await,
+            ClientMessage::Subscribe { since_seq } => self.handle_subscribe(since_seq).await,
+            ClientMessage::RunFollow { run_id } => self.handle_run_follow(run_id).await,
+            ClientMessage::RunUnfollow { run_id } => {
+                self.followed.remove(&run_id);
+                true
+            }
+            ClientMessage::RunInput {
+                run_id,
+                text,
+                submit,
+            } => self.handle_run_input(&run_id, &text, submit).await,
+            ClientMessage::RunResize { run_id, cols, rows } => {
+                self.handle_run_resize(&run_id, cols, rows).await
+            }
+        }
+    }
+
+    async fn send_resync_required(&mut self, message: &str) -> bool {
+        self.event_rx = None;
+        let latest_seq = match Self::current_service(&self.state).await {
+            Some(service) => latest_seq_for(&service).await,
+            None => 0,
+        };
+        self.send(ServerMessage::Error {
+            code: "RESYNC_REQUIRED".to_string(),
+            message: message.to_string(),
+            latest_seq: Some(latest_seq),
+            run_id: None,
+        })
+        .await
+    }
+
+    async fn handle_subscribe(&mut self, since_seq: i64) -> bool {
+        self.event_rx = None;
+        self.last_sent_seq = 0;
+        if since_seq < 0 {
+            return self.send_resync_required("invalid since_seq").await;
+        }
+        let Some(service) = Self::current_service(&self.state).await else {
+            return self
+                .send_error("INVALID_PARAMS", "no repository open; call repo.open first")
+                .await;
+        };
+        // Subscribe before replaying so events committed during replay are
+        // buffered and never lost.
+        let rx = service.store().subscribe();
+        let latest_seq = latest_seq_for(&service).await;
+        let first_batch = match service
+            .run_blocking(move |service| {
+                service.store().events_since(since_seq, WS_EVENT_BATCH)
+            })
+            .await
+        {
+            Ok(events) => events,
+            Err(err) => return self.send_error("INTERNAL", err.to_string()).await,
+        };
+        let decision = replay_decision(
+            since_seq,
+            first_batch.first().map(|event| event.seq),
+            latest_seq,
+        );
+        match decision {
+            ReplayDecision::ResyncRequired => {
+                return self
+                    .send(ServerMessage::Error {
+                        code: "RESYNC_REQUIRED".to_string(),
+                        message: "since_seq is not contiguous with the event log".to_string(),
+                        latest_seq: Some(latest_seq),
+                        run_id: None,
+                    })
+                    .await;
+            }
+            ReplayDecision::LiveOnly => {
+                self.last_sent_seq = since_seq;
+            }
+            ReplayDecision::ReplayFromStart | ReplayDecision::ReplayLive => {
+                let mut batch = first_batch;
+                loop {
+                    let count = batch.len();
+                    for event in batch.drain(..) {
+                        self.last_sent_seq = event.seq;
+                        if !self
+                            .send(ServerMessage::Event {
+                                event: Box::new(event),
+                            })
+                            .await
+                        {
+                            return false;
+                        }
+                    }
+                    if count < WS_EVENT_BATCH {
+                        break;
+                    }
+                    let cursor = self.last_sent_seq;
+                    batch = match service
+                        .run_blocking(move |service| {
+                            service.store().events_since(cursor, WS_EVENT_BATCH)
+                        })
+                        .await
+                    {
+                        Ok(events) => events,
+                        Err(err) => return self.send_error("INTERNAL", err.to_string()).await,
+                    };
+                    if batch.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+        self.event_rx = Some(rx);
+        true
+    }
+
+    async fn handle_event_broadcast(
+        &mut self,
+        result: std::result::Result<EventEnvelope, broadcast::error::RecvError>,
+    ) -> bool {
+        match result {
+            Ok(event) => {
+                if event.seq <= self.last_sent_seq {
+                    return true;
+                }
+                if event.seq != self.last_sent_seq + 1 {
+                    return self.send_resync_required("event sequence gap").await;
+                }
+                self.last_sent_seq = event.seq;
+                self.send(ServerMessage::Event {
+                    event: Box::new(event),
+                })
+                .await
+            }
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                self.send_resync_required("event stream lagged").await
+            }
+            Err(broadcast::error::RecvError::Closed) => {
+                self.event_rx = None;
+                true
+            }
+        }
+    }
+
+    async fn handle_output_broadcast(
+        &mut self,
+        result: std::result::Result<RunOutputChunk, broadcast::error::RecvError>,
+    ) -> bool {
+        match result {
+            Ok(chunk) => {
+                let Some(min_offset) = self.followed.get_mut(&chunk.run_id) else {
+                    return true;
+                };
+                if chunk.end_offset <= *min_offset {
+                    return true;
+                }
+                *min_offset = chunk.end_offset;
+                let data = base64::engine::general_purpose::STANDARD.encode(&chunk.bytes);
+                self.send(ServerMessage::RunOutput {
+                    run_id: chunk.run_id,
+                    end_offset: chunk.end_offset,
+                    data,
+                })
+                .await
+            }
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                let run_ids: Vec<String> = self.followed.keys().cloned().collect();
+                self.followed.clear();
+                self.output_rx = None;
+                for run_id in run_ids {
+                    let ok = self
+                        .send(ServerMessage::Error {
+                            code: "RUN_RESYNC_REQUIRED".to_string(),
+                            message: "run output stream lagged".to_string(),
+                            latest_seq: None,
+                            run_id: Some(run_id),
+                        })
+                        .await;
+                    if !ok {
+                        return false;
+                    }
+                }
+                true
+            }
+            Err(broadcast::error::RecvError::Closed) => {
+                self.output_rx = None;
+                true
+            }
+        }
+    }
+
+    async fn handle_run_follow(&mut self, run_id: String) -> bool {
+        let Some(service) = Self::current_service(&self.state).await else {
+            return self
+                .send_error("INVALID_PARAMS", "no repository open; call repo.open first")
+                .await;
+        };
+        // Subscribe to raw output before attaching so chunks emitted between
+        // the snapshot and the first forwarded chunk are buffered and filtered
+        // by `end_offset > snapshot.output_total_bytes`.
+        let repo_id = service.repo_id().to_string();
+        if self.output_rx.is_none() || self.output_repo_id.as_deref() != Some(repo_id.as_str()) {
+            self.output_rx = Some(service.run_manager().subscribe_output());
+            self.output_repo_id = Some(repo_id);
+            self.followed.clear();
+        }
+        let attached = service
+            .run_blocking(move |service| service.run_manager().attach(&run_id))
+            .await;
+        let attach = match attached {
+            Ok(attach) => attach,
+            Err(err) => {
+                let message = err.to_string();
+                let code = if message.contains("unknown run_id") {
+                    "UNKNOWN_RUN"
+                } else {
+                    "INTERNAL"
+                };
+                return self.send_error(code, message).await;
+            }
+        };
+        self.followed
+            .insert(attach.run_id.clone(), attach.output_total_bytes);
+        self.send(ServerMessage::RunSnapshot { run: attach }).await
+    }
+
+    async fn handle_run_input(&mut self, run_id: &str, text: &str, submit: bool) -> bool {
+        let Some(service) = Self::current_service(&self.state).await else {
+            return self
+                .send_error("INVALID_PARAMS", "no repository open; call repo.open first")
+                .await;
+        };
+        match service.run_manager().input(run_id, text, submit) {
+            Ok(_) => true,
+            Err(err) => {
+                let message = err.to_string();
+                let code = if message.contains("not live") || message.contains("unknown run_id") {
+                    "UNKNOWN_RUN"
+                } else {
+                    "INTERNAL"
+                };
+                self.send_error(code, message).await
+            }
+        }
+    }
+
+    async fn handle_run_resize(&mut self, run_id: &str, cols: u16, rows: u16) -> bool {
+        let Some(service) = Self::current_service(&self.state).await else {
+            return self
+                .send_error("INVALID_PARAMS", "no repository open; call repo.open first")
+                .await;
+        };
+        match service.run_manager().resize(run_id, cols, rows) {
+            Ok(()) => true,
+            Err(err) => {
+                let message = err.to_string();
+                let code = if message.contains("non-zero") {
+                    "INVALID_PARAMS"
+                } else if message.contains("not live") || message.contains("unknown run_id") {
+                    "UNKNOWN_RUN"
+                } else {
+                    "INTERNAL"
+                };
+                self.send_error(code, message).await
+            }
+        }
     }
 }
 

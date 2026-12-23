@@ -15,6 +15,7 @@ pub mod server;
 pub mod service;
 pub mod store;
 pub mod watcher;
+pub mod ws;
 
 pub use config::{
     basaka_home, config_dir_for, config_dir_in, isolation_from_env, memory_baseline_in,
@@ -42,7 +43,9 @@ pub use pty::{
     spawn_pty, OutputRing, OutputSnapshot, PtyExit, PtySession, PtySpawnSpec, SpawnedPty,
     DEFAULT_COLS, DEFAULT_ROWS, OUTPUT_RING_BYTES,
 };
-pub use runs::{AttachResult, HookIngestResult, ProfileSummary, RunManager, RunManagerConfig};
+pub use runs::{
+    AttachResult, HookIngestResult, ProfileSummary, RunManager, RunManagerConfig, RunOutputChunk,
+};
 pub use server::{
     load_or_create_token, resolve_token_file, start_server, RunningServer, DEFAULT_EVENT_LIMIT,
     MAX_EVENT_LIMIT,
@@ -50,3 +53,4 @@ pub use server::{
 pub use service::{GraphPage, RepoService, ScanReport, StatusResult, DEFAULT_RECONCILE_INTERVAL};
 pub use store::{EventStore, NewEvent, Snapshot};
 pub use watcher::{start_watcher, start_watcher_with_debounce, RepoWatcher, DEFAULT_DEBOUNCE};
+pub use ws::{replay_decision, ReplayDecision};

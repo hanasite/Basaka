@@ -10,6 +10,7 @@ basaka-agent = { path = "../basaka-agent" }
 basaka-core = { path = "../basaka-core" }
 basaka-git = { path = "../basaka-git" }
 axum = { workspace = true }
+base64 = { workspace = true }
 chrono = { workspace = true }
 notify = { workspace = true }
 portable-pty = { workspace = true }
@@ -26,3 +27,7 @@ libc = "0.2"
 [[bin]]
 name = "basaka-fixture-agent"
 path = "tests/support/fake_agent.rs"
+
+[dev-dependencies]
+futures-util = "0.3"
+tokio-tungstenite = "0.24"

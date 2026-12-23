@@ -21,6 +21,7 @@ chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "process"] }
-axum = "0.7"
+axum = { version = "0.7", features = ["ws"] }
+base64 = "0.22"
 notify = "6"
 portable-pty = "0.9"

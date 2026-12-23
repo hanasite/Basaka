@@ -44,7 +44,7 @@ use basaka_core::event::{
 use basaka_core::ids::{RunId, WorktreeId};
 use basaka_core::{BasakaError, Result};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use uuid::Uuid;
 
 use crate::config::{config_dir_in, memory_baseline_in};
@@ -147,6 +147,23 @@ pub struct AttachResult {
     pub rows: u16,
     pub output: String,
     pub truncated: bool,
+    /// Cumulative PTY byte offset covered by `output`. Live chunks forwarded
+    /// after this snapshot have strictly greater `end_offset`.
+    #[serde(default)]
+    pub output_total_bytes: u64,
+}
+
+/// Capacity of the per-manager raw PTY output broadcast channel.
+pub const OUTPUT_CHANNEL_CAPACITY: usize = 1024;
+
+/// Raw PTY output chunk broadcast to WebSocket subscribers. `end_offset` is
+/// the cumulative byte count through the end of `bytes`, so consumers can
+/// drop chunks already covered by an `attach` snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunOutputChunk {
+    pub run_id: String,
+    pub end_offset: u64,
+    pub bytes: Vec<u8>,
 }
 
 /// Public launch-profile metadata for `profiles.list`.
@@ -174,6 +191,7 @@ struct Inner {
     live: Mutex<HashMap<RunId, Arc<LiveRun>>>,
     finished: Mutex<VecDeque<(RunId, Arc<OutputRing>)>>,
     start_lock: tokio::sync::Mutex<()>,
+    output_tx: broadcast::Sender<RunOutputChunk>,
 }
 
 struct LiveRun {
@@ -212,6 +230,8 @@ struct LiveState {
     rows: u16,
     stop_requested: bool,
     exited: bool,
+    /// Cumulative bytes observed by `on_output`; drives `RunOutputChunk.end_offset`.
+    output_total: u64,
 }
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -376,6 +396,7 @@ impl RunManager {
         };
         let hook_base_url = RwLock::new(config.initial_hook_base_url.clone());
         let conversations = ConversationStore::new(store.clone());
+        let (output_tx, _) = broadcast::channel(OUTPUT_CHANNEL_CAPACITY);
         Ok(Self {
             inner: Arc::new(Inner {
                 config,
@@ -386,8 +407,16 @@ impl RunManager {
                 live: Mutex::new(HashMap::new()),
                 finished: Mutex::new(VecDeque::new()),
                 start_lock: tokio::sync::Mutex::new(()),
+                output_tx,
             }),
         })
+    }
+
+    /// Subscribe to raw PTY output chunks for every run of this manager.
+    /// Subscribe before `attach` so no chunk between the snapshot and the
+    /// first forwarded frame is missed.
+    pub fn subscribe_output(&self) -> broadcast::Receiver<RunOutputChunk> {
+        self.inner.output_tx.subscribe()
     }
 
     /// Update the hook endpoint URL used for future launches.
@@ -986,6 +1015,7 @@ impl RunManager {
                 rows: DEFAULT_ROWS,
                 stop_requested: false,
                 exited: false,
+                output_total: 0,
             }),
         });
         // Hold the state lock while spawning and recording the startup
@@ -1184,38 +1214,49 @@ impl RunManager {
     }
 
     fn on_output(&self, run: &LiveRun, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
         let text = String::from_utf8_lossy(bytes);
-        if text.is_empty() {
-            return;
-        }
-        let mut st = lock_unpoisoned(&run.state);
-        if st.exited {
-            return;
-        }
-        let total = st.pending_output.len() + text.len();
-        if total > MAX_PENDING_OUTPUT_BYTES {
-            st.pending_truncated = true;
-        }
-        st.pending_output.push_str(&text);
-        trim_to_tail(&mut st.pending_output, MAX_PENDING_OUTPUT_BYTES);
+        let end_offset = {
+            let mut st = lock_unpoisoned(&run.state);
+            if st.exited {
+                return;
+            }
+            st.output_total = st.output_total.saturating_add(bytes.len() as u64);
+            let total = st.pending_output.len() + text.len();
+            if total > MAX_PENDING_OUTPUT_BYTES {
+                st.pending_truncated = true;
+            }
+            st.pending_output.push_str(&text);
+            trim_to_tail(&mut st.pending_output, MAX_PENDING_OUTPUT_BYTES);
 
-        if !st.session_bound {
-            let mut scan = std::mem::take(&mut st.stdout_tail);
-            scan.push_str(&text);
-            if let Some(session_id) = extract_session_id_from_output(&scan) {
-                let _ = self.bind_session_locked(run, &mut st, &session_id, EventSource::Pty);
+            if !st.session_bound {
+                let mut scan = std::mem::take(&mut st.stdout_tail);
+                scan.push_str(&text);
+                if let Some(session_id) = extract_session_id_from_output(&scan) {
+                    let _ = self.bind_session_locked(run, &mut st, &session_id, EventSource::Pty);
+                }
+                if scan.len() > 1024 {
+                    let start = scan.len() - 1024;
+                    let boundary = scan
+                        .char_indices()
+                        .find(|(index, _)| *index >= start)
+                        .map(|(index, _)| index)
+                        .unwrap_or(0);
+                    scan.drain(..boundary);
+                }
+                st.stdout_tail = scan;
             }
-            if scan.len() > 1024 {
-                let start = scan.len() - 1024;
-                let boundary = scan
-                    .char_indices()
-                    .find(|(index, _)| *index >= start)
-                    .map(|(index, _)| index)
-                    .unwrap_or(0);
-                scan.drain(..boundary);
-            }
-            st.stdout_tail = scan;
-        }
+            st.output_total
+        };
+        // Broadcast outside the state lock so a slow subscriber never blocks
+        // PTY draining.
+        let _ = self.inner.output_tx.send(RunOutputChunk {
+            run_id: run.run_id.clone(),
+            end_offset,
+            bytes: bytes.to_vec(),
+        });
     }
 
     fn on_output_flush(&self, run: &LiveRun) {
@@ -1769,6 +1810,11 @@ impl RunManager {
                 rows: st.rows,
                 output: String::from_utf8_lossy(&snapshot.bytes).into_owned(),
                 truncated: snapshot.truncated,
+                // The snapshot bytes come from the PTY ring, so report the
+                // ring's byte total: it can run one chunk ahead of
+                // `on_output`, and using it keeps snapshot bytes and the
+                // chunk filter (`end_offset > output_total_bytes`) exact.
+                output_total_bytes: snapshot.total_bytes,
             });
         }
         let run = self
@@ -1776,7 +1822,7 @@ impl RunManager {
             .conversations
             .get_run(run_id)?
             .ok_or_else(|| BasakaError::Internal(format!("unknown run_id: {run_id}")))?;
-        let output = {
+        let (output, truncated, output_total_bytes) = {
             let finished = lock_unpoisoned(&self.inner.finished);
             finished
                 .iter()
@@ -1786,9 +1832,10 @@ impl RunManager {
                     (
                         String::from_utf8_lossy(&snapshot.bytes).into_owned(),
                         snapshot.truncated,
+                        snapshot.total_bytes,
                     )
                 })
-                .unwrap_or_else(|| (String::new(), false))
+                .unwrap_or_else(|| (String::new(), false, 0))
         };
         Ok(AttachResult {
             run_id: run_id.to_string(),
@@ -1798,8 +1845,9 @@ impl RunManager {
             pid: run.pid,
             cols: DEFAULT_COLS,
             rows: DEFAULT_ROWS,
-            output: output.0,
-            truncated: output.1,
+            output,
+            truncated,
+            output_total_bytes,
         })
     }
 }
