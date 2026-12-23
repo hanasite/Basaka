@@ -64,6 +64,37 @@ impl GitRepo {
         self.run_graph(&args)
     }
 
+    /// Number of commits in `--topo-order` from `tips` up to and including
+    /// `before_oid`, used as the `--skip` count for cursor pagination.
+    ///
+    /// Returns `None` when `before_oid` is not reachable from `tips`.
+    /// [pending verification] this walks the prefix to locate the cursor;
+    /// revisit with a parent-frontier cursor if large-repo paging cost matters.
+    pub fn graph_skip_count(&self, tips: &[String], before_oid: &str) -> Result<Option<usize>> {
+        if tips.is_empty() || !is_oid(before_oid) {
+            return Ok(None);
+        }
+        let mut args: Vec<String> = vec!["rev-list".into(), "--topo-order".into()];
+        push_tips(&mut args, tips)?;
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = self.cmd().run_checked(&refs)?;
+        let mut count = 0usize;
+        for raw in out.stdout.split(|&b| b == b'\n') {
+            let line = match raw.last() {
+                Some(b'\r') => &raw[..raw.len() - 1],
+                _ => raw,
+            };
+            if line.is_empty() {
+                continue;
+            }
+            count += 1;
+            if line == before_oid.as_bytes() {
+                return Ok(Some(count));
+            }
+        }
+        Ok(None)
+    }
+
     /// Commits reachable from `new_tips` but not from any `known_oids`.
     ///
     /// Revisions are fed to `git rev-list --stdin` (tips, then `--not`, then

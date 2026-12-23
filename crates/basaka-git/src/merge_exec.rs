@@ -100,7 +100,8 @@ pub struct CommitShape {
 /// Read the tree oid and parent list of commit `oid`.
 pub fn commit_shape(cwd: &Path, oid: &str) -> Result<CommitShape> {
     ensure_oid("commit", oid)?;
-    let tree_out = GitCmd::new(cwd).run_checked(&["rev-parse", "--verify", &format!("{oid}^{{tree}}")])?;
+    let tree_out =
+        GitCmd::new(cwd).run_checked(&["rev-parse", "--verify", &format!("{oid}^{{tree}}")])?;
     let tree_oid = tree_out.stdout_lossy().trim().to_string();
     if !is_oid(&tree_oid) {
         return Err(BasakaError::Internal(format!(
@@ -181,12 +182,7 @@ pub fn git_merge_no_ff(
 /// `git merge --ff-only <source_oid>` inside a clean worktree.
 pub fn git_merge_ff_only(worktree: &Path, source_oid: &str) -> Result<CmdOutput> {
     ensure_oid("source", source_oid)?;
-    GitCmd::new(worktree).run(&[
-        "merge",
-        "--ff-only",
-        "--no-verify",
-        source_oid,
-    ])
+    GitCmd::new(worktree).run(&["merge", "--ff-only", "--no-verify", source_oid])
 }
 
 /// `git merge --squash <source_oid>`: stages the merged tree, no commit.

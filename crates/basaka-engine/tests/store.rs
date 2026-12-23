@@ -2,9 +2,9 @@ mod common;
 
 use basaka_core::event::{
     DedupKind, EventPayload, EventSource, MergeGateApprovedPayload, MergeGateCreatedPayload,
-    MergeGateMergedPayload, MergeGateReadyPayload, RepoOpenedPayload, WorktreeCreatedPayload,
-    WorktreeDirtyChangedPayload, WorktreeHeadChangedPayload, WorktreeRemovedPayload,
-    RefUpdatedPayload,
+    MergeGateMergedPayload, MergeGateReadyPayload, RefUpdatedPayload, RepoOpenedPayload,
+    WorktreeCreatedPayload, WorktreeDirtyChangedPayload, WorktreeHeadChangedPayload,
+    WorktreeRemovedPayload,
 };
 use basaka_core::git::RefKind;
 use basaka_core::lane::LaneDisplayConfig;
@@ -60,21 +60,25 @@ fn sample_events(root: &std::path::Path) -> Vec<NewEvent> {
         ref_updated("refs/heads/main", None, Some("aaaa")),
         worktree_created("w_main", "/tmp/repo", "aaaa"),
         worktree_created("w_side", "/tmp/repo-side", "aaaa"),
-        NewEvent::engine(EventPayload::WorktreeHeadChanged(WorktreeHeadChangedPayload {
-            worktree_id: "w_side".into(),
-            head: branch_head("bbbb"),
-            previous_head: branch_head("aaaa"),
-        }))
+        NewEvent::engine(EventPayload::WorktreeHeadChanged(
+            WorktreeHeadChangedPayload {
+                worktree_id: "w_side".into(),
+                head: branch_head("bbbb"),
+                previous_head: branch_head("aaaa"),
+            },
+        ))
         .with_repo("r_test")
         .with_worktree("w_side"),
-        NewEvent::engine(EventPayload::WorktreeDirtyChanged(WorktreeDirtyChangedPayload {
-            worktree_id: "w_side".into(),
-            dirty: true,
-            staged: 1,
-            unstaged: 2,
-            untracked: 3,
-            conflicted: 0,
-        }))
+        NewEvent::engine(EventPayload::WorktreeDirtyChanged(
+            WorktreeDirtyChangedPayload {
+                worktree_id: "w_side".into(),
+                dirty: true,
+                staged: 1,
+                unstaged: 2,
+                untracked: 3,
+                conflicted: 0,
+            },
+        ))
         .with_repo("r_test")
         .with_worktree("w_side"),
         ref_updated("refs/heads/main", Some("aaaa"), Some("bbbb")),
@@ -151,12 +155,10 @@ fn exact_dedupe_returns_existing_event_without_new_row() {
     let store = EventStore::open(temp.path().join("state.db")).unwrap();
     let event = NewEvent::new(
         EventSource::Hook,
-        EventPayload::RepoScanCompleted(
-            basaka_core::event::RepoScanCompletedPayload {
-                trigger: basaka_core::worktree::ScanTrigger::Watcher,
-                changed_count: 0,
-            },
-        ),
+        EventPayload::RepoScanCompleted(basaka_core::event::RepoScanCompletedPayload {
+            trigger: basaka_core::worktree::ScanTrigger::Watcher,
+            changed_count: 0,
+        }),
     )
     .with_repo("r_test")
     .with_source_event_id("hook-1")
@@ -214,7 +216,10 @@ fn replay_and_events_since_bounds() {
     match &first.payload {
         EventPayload::RefUpdated(p) => {
             assert_eq!(p.ref_name, "refs/heads/main");
-            assert_eq!(p.new_oid.as_deref(), Some("0000000000000000000000000000000000000000"));
+            assert_eq!(
+                p.new_oid.as_deref(),
+                Some("0000000000000000000000000000000000000000")
+            );
         }
         other => panic!("unexpected payload {other:?}"),
     }
@@ -225,7 +230,9 @@ async fn subscribe_receives_committed_events() {
     let temp = TempDir::new();
     let store = EventStore::open(temp.path().join("state.db")).unwrap();
     let mut rx = store.subscribe();
-    let env = store.append(ref_updated("refs/heads/main", None, Some("aaaa"))).unwrap();
+    let env = store
+        .append(ref_updated("refs/heads/main", None, Some("aaaa")))
+        .unwrap();
     let received = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
         .await
         .unwrap()
@@ -273,24 +280,28 @@ fn dirty_and_head_projection_updates() {
         .unwrap();
     store
         .append(
-            NewEvent::engine(EventPayload::WorktreeHeadChanged(WorktreeHeadChangedPayload {
-                worktree_id: "w1".into(),
-                head: branch_head("bbbb"),
-                previous_head: branch_head("aaaa"),
-            }))
+            NewEvent::engine(EventPayload::WorktreeHeadChanged(
+                WorktreeHeadChangedPayload {
+                    worktree_id: "w1".into(),
+                    head: branch_head("bbbb"),
+                    previous_head: branch_head("aaaa"),
+                },
+            ))
             .with_repo("r_test"),
         )
         .unwrap();
     store
         .append(
-            NewEvent::engine(EventPayload::WorktreeDirtyChanged(WorktreeDirtyChangedPayload {
-                worktree_id: "w1".into(),
-                dirty: true,
-                staged: 1,
-                unstaged: 2,
-                untracked: 3,
-                conflicted: 0,
-            }))
+            NewEvent::engine(EventPayload::WorktreeDirtyChanged(
+                WorktreeDirtyChangedPayload {
+                    worktree_id: "w1".into(),
+                    dirty: true,
+                    staged: 1,
+                    unstaged: 2,
+                    untracked: 3,
+                    conflicted: 0,
+                },
+            ))
             .with_repo("r_test"),
         )
         .unwrap();
@@ -298,7 +309,10 @@ fn dirty_and_head_projection_updates() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].head, branch_head("bbbb"));
     assert!(rows[0].dirty);
-    assert_eq!((rows[0].staged, rows[0].unstaged, rows[0].untracked), (1, 2, 3));
+    assert_eq!(
+        (rows[0].staged, rows[0].unstaged, rows[0].untracked),
+        (1, 2, 3)
+    );
 }
 
 #[test]
@@ -321,12 +335,17 @@ fn rebuild_matches_incremental_and_preserves_display_config() {
     let replayed = store.rebuild().unwrap();
     assert_eq!(replayed, before.latest_seq as usize);
     let after = store.resync(None).unwrap();
-    assert_eq!(before, after, "rebuild must reproduce the incremental projection");
+    assert_eq!(
+        before, after,
+        "rebuild must reproduce the incremental projection"
+    );
 
     // Display config is user state, not event-derived.
     let configs = store.lane_display_configs("r_test").unwrap();
     assert_eq!(configs, vec![config]);
-    assert!(store.remove_lane_display("r_test", "wt:w_main+ref:refs/heads/main").unwrap());
+    assert!(store
+        .remove_lane_display("r_test", "wt:w_main+ref:refs/heads/main")
+        .unwrap());
     assert!(store.lane_display_configs("r_test").unwrap().is_empty());
 }
 
@@ -349,8 +368,11 @@ fn reopen_keeps_events_and_rebuilds_on_version_mismatch() {
     {
         let conn = rusqlite::Connection::open(&db).unwrap();
         conn.execute("DELETE FROM worktrees", []).unwrap();
-        conn.execute("UPDATE meta SET value = '0' WHERE key = 'projection_version'", [])
-            .unwrap();
+        conn.execute(
+            "UPDATE meta SET value = '0' WHERE key = 'projection_version'",
+            [],
+        )
+        .unwrap();
     }
     let store = EventStore::open(&db).unwrap();
     assert_eq!(store.worktrees("r_test").unwrap().len(), 1);

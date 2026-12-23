@@ -3,6 +3,7 @@
 //! Patch output is produced by `git diff --no-color --no-ext-diff
 //! --no-textconv -M` with `core.quotepath=false` so non-ASCII paths stay raw.
 
+use std::io::Read;
 use std::path::Path;
 
 use basaka_core::{BasakaError, Result};
@@ -11,6 +12,12 @@ use serde::{Deserialize, Serialize};
 use crate::cmd::GitCmd;
 use crate::graph::resolve_commit;
 use crate::repo::GitRepo;
+
+/// Maximum size of an untracked file rendered as a text diff. Larger files
+/// are reported as binary/too-large without reading their contents.
+pub const UNTRACKED_MAX_BYTES: u64 = 1024 * 1024;
+/// Leading bytes inspected by the binary heuristic (matching git).
+const BINARY_PROBE_BYTES: usize = 8000;
 
 /// Which changes of a worktree to diff.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -288,24 +295,50 @@ fn append_untracked(cmd: &GitCmd, worktree_path: &Path, diffs: &mut Vec<FileDiff
         }
         let rel = String::from_utf8_lossy(raw).into_owned();
         let full = worktree_path.join(&rel);
-        let bytes = match std::fs::read(&full) {
-            Ok(bytes) => bytes,
+        let mut file = match std::fs::File::open(&full) {
+            Ok(file) => file,
             // A dangling symlink or a file removed between listing and read.
             Err(_) => continue,
         };
+        let metadata = match file.metadata() {
+            Ok(metadata) => metadata,
+            Err(_) => continue,
+        };
+        // Size gate first: never load oversized or non-regular files.
+        if !metadata.is_file() || metadata.len() > UNTRACKED_MAX_BYTES {
+            diffs.push(binary_untracked_diff(rel));
+            continue;
+        }
+        let mut bytes = Vec::with_capacity(metadata.len() as usize);
+        if (&mut file)
+            .take(UNTRACKED_MAX_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
+            continue;
+        }
+        // Catch a file that grew past the cap after the metadata check.
+        if bytes.len() as u64 > UNTRACKED_MAX_BYTES {
+            diffs.push(binary_untracked_diff(rel));
+            continue;
+        }
         diffs.push(untracked_file_diff(rel, &bytes));
     }
     Ok(())
 }
 
+fn binary_untracked_diff(rel: String) -> FileDiff {
+    FileDiff {
+        path: rel,
+        old_path: None,
+        binary: true,
+        hunks: Vec::new(),
+    }
+}
+
 fn untracked_file_diff(rel: String, bytes: &[u8]) -> FileDiff {
     if looks_binary(bytes) {
-        return FileDiff {
-            path: rel,
-            old_path: None,
-            binary: true,
-            hunks: Vec::new(),
-        };
+        return binary_untracked_diff(rel);
     }
     let text = String::from_utf8_lossy(bytes);
     let mut lines: Vec<&str> = text.split('\n').collect();
@@ -344,7 +377,7 @@ fn untracked_file_diff(rel: String, bytes: &[u8]) -> FileDiff {
 
 /// Git's binary heuristic: a NUL byte in the first 8000 bytes.
 fn looks_binary(bytes: &[u8]) -> bool {
-    let head = &bytes[..bytes.len().min(8000)];
+    let head = &bytes[..bytes.len().min(BINARY_PROBE_BYTES)];
     head.contains(&0)
 }
 

@@ -21,6 +21,7 @@
 - **读**：优先 `gix` 读取 refs/对象/提交图；状态（index/worktree/dirty/unmerged）通过 `git status --porcelain=v2 -z --branch` 与 `git worktree list --porcelain` 取得，解析器需带夹具测试。若 `gix` 在某检查项与 git CLI 不一致，以 git CLI 为准 [待实测]。
 - **写**：一律调用 `git` CLI（`git -C <worktree> ...`），不重造对象写入逻辑；`argv` 数组直接 spawn，不经 shell。
 - 所有 git 调用统一：超时、取消、捕获 stdout/stderr/exit code、固定 `LC_ALL=C`（或等效保证输出稳定）[待实测 Windows 编码影响]、设置 `GIT_TERMINAL_PROMPT=0` 防止交互阻塞。
+- 所有 git 调用清除继承的 `GIT_DIR`、`GIT_WORK_TREE`、`GIT_INDEX_FILE`、`GIT_COMMON_DIR`，只以命令的 `cwd` 定位仓库；同时设置 `GIT_OPTIONAL_LOCKS=0`，避免只读命令（如 `git status`）刷新 index stat 缓存或拿 `index.lock` [待实测 Windows 下行为]。
 - 不在引擎中执行会触发网络的操作（fetch/push）——v0.1 范围外 [待确认]。
 - 最小 git 版本：支持 `git worktree` 与 `git merge-tree --write-tree` 的版本（推测 ≥2.38，[待实测]），打开仓库时检测并提示不满足。
 
@@ -136,32 +137,53 @@ PreflightSnapshot {
 ## 8. Diff
 
 - commit diff：`git show --format= --patch --no-color <oid>` 或 `git diff <parent> <oid>` [待实测 选择标准输出格式供解析]；
-- worktree diff：`git diff --no-color`（unstaged）、`git diff --cached --no-color`（staged）、untracked 文件按需读取；
+- worktree diff：`git diff --no-color`（unstaged）、`git diff --cached --no-color`（staged）、untracked 文件按需读取；untracked 文件先用 `metadata().len()` 做大小门限，超过 1 MiB 的文件不读取内容，直接标记为 `binary: true`（binary/too-large）；二进制探测只看前 8000 字节。
 - 输出统一解析为 `FileDiff { path, old_path?, hunks: [ { header, lines: [ { kind: add|del|ctx, old_no?, new_no?, text } ] } ] }`；v0.1 支持文本文件，二进制显示"二进制文件"。
 - 分支 diff：相对 start-from/merge-base [待实测 合并基确定规则]：`git diff <merge_base>...<branch>`。
 
 ## 9. 引擎对外 API（RPC，供前端/未来 VSCode）
 
-方法命名与参数（JSON）；所有方法返回 `Result<T, EngineError>`。
+传输：`POST /rpc`，请求体 `{"method": "...", "params": {...}}`；成功返回
+`{"ok": true, "result": ...}`；失败返回
+`{"ok": false, "error": {"code": "...", "message": "..."}}`（参数/鉴权等请求错误
+用 400/401/403，业务错误返回 200 且 `code` 为 `BasakaError` 错误码）。
+
+约定：
+
+- 除 `repo.open` 外，下表方法均接受可选 `repo_id`；若提供且与当前打开仓库不一致，
+  返回 `INVALID_PARAMS`。
+- 所有方法返回 `Result<T, EngineError>` 语义；以下输出列的是 `result` 字段形状。
+- `MergeStrategy` 取值为 `merge_commit | fast_forward | squash`。
 
 | 方法 | 输入 | 输出 | 说明 |
 |---|---|---|---|
-| `repo.open` | `{path}` | `RepositoryInfo` | 校验并打开，启动监听与扫描 |
-| `repo.scan` | `{repo_id}` | `ScanResult` | 强制重扫 |
-| `graph.page` | `{repo_id, tip?, before_oid?, limit}` | `{commits, refs, next_cursor?}` | 分页 DAG |
+| `repo.open` | `{path}` | `{repo_id, repository, latest_seq}` | 校验并打开；启动文件监听 + 5s 周期对账扫描；重复打开同一仓库复用现有服务；切换到另一仓库时停止旧监听/对账任务 |
+| `repo.scan` | `{repo_id}` | `{trigger, changed_count, events, latest_seq}` | 强制重扫并返回本次产生的事件 |
+| `graph.page` | `{repo_id, tip?, before_oid?, limit?}` | `{commits, refs, next_cursor?}` | 分页 DAG；`tip` 省略时取所有 ref/worktree HEAD；`before_oid` 传上一页 `next_cursor`（跳过该提交及其之前页）；`limit` 默认 100；`next_cursor` 仅当本页满 `limit` 条时返回；`before_oid` 不可达返回错误 [待实测 `--skip` 大仓库开销] |
 | `refs.list` | `{repo_id}` | `[Ref]` | |
 | `worktree.list` | `{repo_id}` | `[Worktree]` | 含 HEAD/index/working |
 | `worktree.create` | `{repo_id, path, branch:{new|existing|detach}, start_ref?}` | `Worktree` | 内部锁 + 校验 |
-| `worktree.remove` | `{repo_id, worktree_id, force?}` | `ok` | 未合并分支处理见 §10 |
-| `status.get` | `{repo_id, worktree_id}` | `Worktree` | 重扫单 worktree |
+| `worktree.remove` | `{repo_id, worktree_id, force?}` | `{removed: true}` | 按 `worktree_id` 解析路径；未知 id 返回 `INVALID_PARAMS`；未合并分支处理见 §10 |
+| `status.get` | `{repo_id, worktree_id}` | `Worktree` | 重扫并返回该 worktree；未知 id 返回 `INVALID_PARAMS` |
 | `diff.commit` | `{repo_id, oid}` | `[FileDiff]` | |
-| `diff.worktree` | `{repo_id, worktree_id, scope: staged|unstaged|all}` | `[FileDiff]` | |
-| `diff.branch` | `{repo_id, branch, base?}` | `[FileDiff]` | |
-| `merge.preflight` | `{repo_id, source_ref, target_ref, strategy}` | `MergeGate` | 生成闸门+快照 |
-| `merge.approve` | `{gate_id}` | `MergeGate` | 重新校验，通过则 Approved |
+| `diff.worktree` | `{repo_id, worktree_id, scope: staged|unstaged|all}` | `[FileDiff]` | 未知 `worktree_id` 返回 `INVALID_PARAMS` |
+| `diff.branch` | `{repo_id, branch, base?}` | `[FileDiff]` | `base` 省略时取主 worktree 的 `HEAD`；`git diff <base>...<branch>` |
+| `merge.preflight` | `{repo_id, source_ref, target_ref, strategy}` | `MergeGate` | 一次调用创建闸门并预检，返回 `ready` 或 `conflict` 状态 |
+| `merge.preflight`（附加形式） | `{gate_id}` | `MergeGate` | 对已有闸门重新预检（配合 `merge.create`） |
+| `merge.approve` | `{gate_id, approved_by?}` | `MergeGate` | 重新校验，通过则 Approved；`approved_by` 默认 `"human"` |
 | `merge.execute` | `{gate_id}` | `MergeGate` | 重新校验后执行；支持取消 |
 | `merge.cancel` | `{gate_id}` | `MergeGate` | |
-| `events.subscribe` | `{since_seq?, repo_id?}` | stream | 见 EVENT_SPEC |
+| `events.subscribe` | `{since_seq?, limit?, repo_id?}` | `[EventEnvelope]` | 当前实现返回 JSON 数组（非流式）；`limit` 默认 100，上限 1000 |
+
+附加方法（非 §9 核心契约，保留以支持细粒度闸门操作）：
+
+| 方法 | 输入 | 输出 | 说明 |
+|---|---|---|---|
+| `merge.create` | `{repo_id?, source_ref, target_ref, strategy}` | `MergeGate` | 仅创建 `draft` 闸门，不预检 |
+| `merge.get` | `{repo_id?, gate_id}` | `MergeGate` 或 `null` | |
+| `merge.list` | `{repo_id?}` | `[MergeGate]` | |
+| `merge.reject` | `{repo_id?, gate_id, reason?}` | `MergeGate` | |
+| `GET /events?since_seq=N&limit=M` | — | `[EventEnvelope]` | 与 `events.subscribe` 等价，需 Bearer token 与 loopback Host/Origin 校验 |
 
 ## 10. Worktree 操作
 

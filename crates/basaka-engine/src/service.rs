@@ -134,7 +134,9 @@ fn lock_contents(pid: u32) -> String {
 }
 
 fn parse_lock_pid(text: &str) -> Option<u32> {
-    text.lines().next().and_then(|line| line.trim().parse().ok())
+    text.lines()
+        .next()
+        .and_then(|line| line.trim().parse().ok())
 }
 
 fn lock_is_stale(path: &Path) -> bool {
@@ -153,8 +155,7 @@ fn pid_is_alive(pid: u32) -> bool {
     use std::ffi::c_void;
     #[link(name = "kernel32")]
     extern "system" {
-        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32)
-            -> *mut c_void;
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut c_void;
         fn CloseHandle(handle: *mut c_void) -> i32;
         fn GetLastError() -> u32;
     }
@@ -345,12 +346,10 @@ impl RepoService {
         }
         let changed_count = emitted.len();
         let completed = self.inner.store.append(
-            NewEvent::engine(EventPayload::RepoScanCompleted(
-                RepoScanCompletedPayload {
-                    trigger,
-                    changed_count: changed_count as u32,
-                },
-            ))
+            NewEvent::engine(EventPayload::RepoScanCompleted(RepoScanCompletedPayload {
+                trigger,
+                changed_count: changed_count as u32,
+            }))
             .with_repo(self.inner.repo_id.clone()),
         )?;
         emitted.push(completed);
@@ -654,7 +653,7 @@ impl RepoService {
             return Err(BasakaError::ConflictStateChanged);
         }
 
-        let projected_wts: HashMap<String, (PathBuf, HeadState, u32, u32, u32, u32, bool)> = self
+        let projected_wts: HashMap<String, WorktreeSnapshot> = self
             .inner
             .store
             .worktrees(repo_id)?
@@ -674,7 +673,7 @@ impl RepoService {
                 )
             })
             .collect();
-        let scanned_wts: HashMap<String, (PathBuf, HeadState, u32, u32, u32, u32, bool)> = scan
+        let scanned_wts: HashMap<String, WorktreeSnapshot> = scan
             .worktrees
             .iter()
             .map(|wt| {
@@ -738,6 +737,73 @@ impl RepoService {
         })
         .await
         .map_err(join_err)?
+    }
+
+    /// Cursor-paginated graph page per GIT_ENGINE_SPEC section 9:
+    /// `tip?`, `before_oid?`, `limit`. Emits `graph.loaded`.
+    pub async fn graph_page_cursor(
+        &self,
+        tip: Option<&str>,
+        before_oid: Option<&str>,
+        limit: usize,
+    ) -> Result<GraphPage> {
+        let service = self.clone();
+        let tip = tip.map(str::to_string);
+        let before_oid = before_oid.map(str::to_string);
+        tokio::task::spawn_blocking(move || {
+            service.graph_page_cursor_blocking(tip.as_deref(), before_oid.as_deref(), limit)
+        })
+        .await
+        .map_err(join_err)?
+    }
+
+    fn graph_page_cursor_blocking(
+        &self,
+        tip: Option<&str>,
+        before_oid: Option<&str>,
+        limit: usize,
+    ) -> Result<GraphPage> {
+        let resolved: Vec<String> = match tip {
+            Some(tip) => {
+                if tip.is_empty() || tip.starts_with('-') {
+                    return Err(BasakaError::Internal(format!("invalid graph tip: {tip:?}")));
+                }
+                vec![tip.to_string()]
+            }
+            None => self.inner.repo.all_tips()?,
+        };
+        let skip = match before_oid {
+            Some(oid) => self
+                .inner
+                .repo
+                .graph_skip_count(&resolved, oid)?
+                .ok_or_else(|| {
+                    BasakaError::Internal(format!(
+                        "before_oid {oid} is not reachable from the requested tips"
+                    ))
+                })?,
+            None => 0,
+        };
+        let commits = self.inner.repo.graph_page(&resolved, limit, skip)?;
+        let next_cursor = if limit > 0 && commits.len() == limit {
+            commits.last().map(|commit| commit.oid.clone())
+        } else {
+            None
+        };
+        let refs = self.inner.repo.list_refs()?;
+        self.inner.store.append(
+            NewEvent::engine(EventPayload::GraphLoaded(GraphLoadedPayload {
+                tip_count: resolved.len() as u32,
+                new_commit_count: commits.len() as u32,
+                cursor: commits.last().map(|commit| commit.oid.clone()),
+            }))
+            .with_repo(self.inner.repo_id.clone()),
+        )?;
+        Ok(GraphPage {
+            commits,
+            refs,
+            next_cursor,
+        })
     }
 
     /// Page of commits for the graph view, defaulting to all tips. Emits
@@ -861,6 +927,16 @@ impl RepoService {
         .await
     }
 
+    /// Fresh status for one worktree by id (`status.get` per section 9).
+    pub async fn status_get_worktree(&self, worktree_id: &str) -> Result<Option<WorktreeInfo>> {
+        let worktree_id = worktree_id.to_string();
+        self.run_blocking(move |service| {
+            let worktrees = service.inner.repo.list_worktrees()?;
+            Ok(worktrees.into_iter().find(|wt| wt.id == worktree_id))
+        })
+        .await
+    }
+
     pub async fn diff_commit(&self, oid: &str) -> Result<Vec<FileDiff>> {
         let oid = oid.to_string();
         self.run_blocking(move |service| service.inner.repo.diff_commit(&oid))
@@ -897,7 +973,11 @@ impl RepoService {
     }
 }
 
-/// Result of `status.get`: fresh git scan plus projected merge gates.
+/// Fields compared when verifying that a projected worktree snapshot still
+/// matches git before a write.
+type WorktreeSnapshot = (PathBuf, HeadState, u32, u32, u32, u32, bool);
+
+/// Result of `status.get` (legacy full snapshot helper).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusResult {
     pub repository: RepositoryInfo,
@@ -905,6 +985,15 @@ pub struct StatusResult {
     pub worktrees: Vec<WorktreeInfo>,
     pub merge_gates: Vec<crate::projection::MergeGateRow>,
     pub latest_seq: i64,
+}
+
+/// Cursor-paginated commit graph page (`graph.page` per section 9).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphPage {
+    pub commits: Vec<CommitInfo>,
+    pub refs: Vec<RefEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 fn resolve_worktree_path(service: &RepoService, selector: Option<&str>) -> Result<PathBuf> {

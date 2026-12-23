@@ -6,7 +6,10 @@ use basaka_engine::RepoService;
 use common::TestRepo;
 
 fn payload_types(events: &[EventEnvelope]) -> Vec<&'static str> {
-    events.iter().map(|event| event.payload.event_type()).collect()
+    events
+        .iter()
+        .map(|event| event.payload.event_type())
+        .collect()
 }
 
 fn events_of(service: &RepoService, from_seq: i64) -> Vec<EventEnvelope> {
@@ -41,7 +44,10 @@ fn rev_parse(repo: &TestRepo, rev: &str) -> String {
     repo.git_ok(&["rev-parse", rev]).trim().to_string()
 }
 
-async fn stored_snapshot(service: &RepoService, gate_id: &str) -> basaka_core::merge::PreflightSnapshot {
+async fn stored_snapshot(
+    service: &RepoService,
+    gate_id: &str,
+) -> basaka_core::merge::PreflightSnapshot {
     // The snapshot is captured at preflight; re-read it from the gate record
     // via the store's record JSON to avoid changing public Merges API.
     let raw = service
@@ -88,8 +94,14 @@ async fn path_a_merge_commit_success() {
     assert_eq!(parts[0], result);
     assert_eq!(parts[1], main_old);
     assert_eq!(parts[2], feat_oid);
-    assert_eq!(repo.git_ok(&["show", &format!("{result}:feat.txt")]), "feat\n");
-    assert_eq!(repo.git_ok(&["show", &format!("{result}:main.txt")]), "main\n");
+    assert_eq!(
+        repo.git_ok(&["show", &format!("{result}:feat.txt")]),
+        "feat\n"
+    );
+    assert_eq!(
+        repo.git_ok(&["show", &format!("{result}:main.txt")]),
+        "main\n"
+    );
     assert!(repo.git_ok(&["status", "--porcelain"]).trim().is_empty());
 
     let events = events_of(&service, base_seq);
@@ -123,7 +135,10 @@ async fn path_a_merge_commit_success() {
         })
         .unwrap();
     let snapshot = stored_snapshot(&service, &gate.id).await;
-    assert_eq!(merging.intent.source_oid.as_deref(), Some(feat_oid.as_str()));
+    assert_eq!(
+        merging.intent.source_oid.as_deref(),
+        Some(feat_oid.as_str())
+    );
     assert_eq!(
         merging.intent.tree_oid.as_deref(),
         Some(snapshot.merge_tree.tree_oid.as_str())
@@ -132,9 +147,17 @@ async fn path_a_merge_commit_success() {
         merging.intent.expected_parents,
         vec![main_old.clone(), feat_oid.clone()]
     );
-    let serialized = serde_json::to_value(&events.iter().find(|event| matches!(event.payload, EventPayload::MergeGateMerging(_))).unwrap()).unwrap();
+    let serialized = serde_json::to_value(
+        events
+            .iter()
+            .find(|event| matches!(event.payload, EventPayload::MergeGateMerging(_)))
+            .unwrap(),
+    )
+    .unwrap();
     assert!(
-        serialized["payload"]["intent"].get("expected_new_oid").is_none(),
+        serialized["payload"]["intent"]
+            .get("expected_new_oid")
+            .is_none(),
         "intent must not persist a predicted oid: {serialized}"
     );
 
@@ -182,10 +205,7 @@ async fn path_a_dirty_target_rejected() {
             _ => None,
         })
         .expect("ready event");
-    assert_eq!(
-        ready_event.failure_code.as_deref(),
-        Some("WORKTREE_DIRTY")
-    );
+    assert_eq!(ready_event.failure_code.as_deref(), Some("WORKTREE_DIRTY"));
 
     let rows = service.store().merge_gates(service.repo_id()).unwrap();
     let row = rows.iter().find(|row| row.id == gate.id).unwrap();
@@ -234,10 +254,20 @@ async fn path_a_squash_success() {
     assert_eq!(repo.head_oid(), result);
     let parents = repo.git_ok(&["rev-list", "--parents", "-n", "1", &result]);
     let parts: Vec<&str> = parents.split_whitespace().collect();
-    assert_eq!(parts.len(), 2, "squash commit must have one parent: {parents}");
+    assert_eq!(
+        parts.len(),
+        2,
+        "squash commit must have one parent: {parents}"
+    );
     assert_eq!(parts[1], main_old);
-    assert_eq!(repo.git_ok(&["show", &format!("{result}:feat.txt")]), "feat\n");
-    assert_eq!(repo.git_ok(&["show", &format!("{result}:main.txt")]), "main\n");
+    assert_eq!(
+        repo.git_ok(&["show", &format!("{result}:feat.txt")]),
+        "feat\n"
+    );
+    assert_eq!(
+        repo.git_ok(&["show", &format!("{result}:main.txt")]),
+        "main\n"
+    );
     assert!(repo.git_ok(&["status", "--porcelain"]).trim().is_empty());
     assert_ne!(result, feat_oid);
 }
@@ -290,8 +320,14 @@ async fn path_b_merge_commit_cas_success() {
     let parts: Vec<&str> = parents.split_whitespace().collect();
     assert_eq!(parts[1], target_old);
     assert_eq!(parts[2], feat_oid);
-    assert_eq!(repo.git_ok(&["show", &format!("{result}:target.txt")]), "target\n");
-    assert_eq!(repo.git_ok(&["show", &format!("{result}:feat.txt")]), "feat\n");
+    assert_eq!(
+        repo.git_ok(&["show", &format!("{result}:target.txt")]),
+        "target\n"
+    );
+    assert_eq!(
+        repo.git_ok(&["show", &format!("{result}:feat.txt")]),
+        "feat\n"
+    );
 
     let events = events_of(&service, base_seq);
     let merged = events
@@ -360,7 +396,10 @@ async fn path_b_squash_success() {
     let parts: Vec<&str> = parents.split_whitespace().collect();
     assert_eq!(parts.len(), 2);
     assert_eq!(parts[1], target_old);
-    assert_eq!(repo.git_ok(&["show", &format!("{result}:feat.txt")]), "feat\n");
+    assert_eq!(
+        repo.git_ok(&["show", &format!("{result}:feat.txt")]),
+        "feat\n"
+    );
     assert_eq!(repo.head_oid(), init);
 }
 
@@ -395,7 +434,10 @@ async fn stale_after_external_target_advance() {
         })
         .expect("stale event");
     assert!(
-        stale.reasons.iter().any(|reason| reason.contains("target ref")),
+        stale
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("target ref")),
         "{:?}",
         stale.reasons
     );
@@ -528,11 +570,7 @@ fn install_prepare_commit_msg_hook(repo: &TestRepo, marker: &str) {
     let hooks = repo.path().join(".git").join("hooks");
     std::fs::create_dir_all(&hooks).unwrap();
     let hook = hooks.join("prepare-commit-msg");
-    std::fs::write(
-        &hook,
-        format!("#!/bin/sh\necho \"{marker}\" >> \"$1\"\n"),
-    )
-    .unwrap();
+    std::fs::write(&hook, format!("#!/bin/sh\necho \"{marker}\" >> \"$1\"\n")).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -552,13 +590,7 @@ async fn path_a_merge_commit_survives_prepare_commit_msg_hook() {
         .unwrap();
     let gate = service.merge_preflight(&gate.id).await.unwrap();
     assert_eq!(gate.state, MergeGateState::Ready);
-    let snapshot_tree = gate
-        .snapshot
-        .as_ref()
-        .unwrap()
-        .merge_tree
-        .tree_oid
-        .clone();
+    let snapshot_tree = gate.snapshot.as_ref().unwrap().merge_tree.tree_oid.clone();
     let gate = service.merge_approve(&gate.id, "human").await.unwrap();
     let before = service.store().latest_seq().unwrap();
     let gate = service.merge_execute(&gate.id).await.unwrap();
@@ -604,13 +636,7 @@ async fn path_a_squash_survives_commit_cleanup_verbatim() {
         .unwrap();
     let gate = service.merge_preflight(&gate.id).await.unwrap();
     assert_eq!(gate.state, MergeGateState::Ready);
-    let snapshot_tree = gate
-        .snapshot
-        .as_ref()
-        .unwrap()
-        .merge_tree
-        .tree_oid
-        .clone();
+    let snapshot_tree = gate.snapshot.as_ref().unwrap().merge_tree.tree_oid.clone();
     let gate = service.merge_approve(&gate.id, "human").await.unwrap();
     let gate = service.merge_execute(&gate.id).await.unwrap();
     assert_eq!(gate.state, MergeGateState::Merged);
@@ -626,7 +652,10 @@ async fn path_a_squash_survives_commit_cleanup_verbatim() {
         .trim()
         .to_string();
     assert_eq!(tree, snapshot_tree);
-    assert_eq!(repo.git_ok(&["show", &format!("{result}:feat.txt")]), "feat\n");
+    assert_eq!(
+        repo.git_ok(&["show", &format!("{result}:feat.txt")]),
+        "feat\n"
+    );
     assert!(repo.git_ok(&["status", "--porcelain"]).trim().is_empty());
     assert_ne!(result, feat_oid);
 }

@@ -31,14 +31,14 @@ fn parse_args() -> Result<Cli> {
                 let value = args
                     .next()
                     .ok_or_else(|| BasakaError::Internal("--port requires a number".into()))?;
-                port = value.parse::<u16>().map_err(|_| {
-                    BasakaError::Internal(format!("invalid --port value: {value}"))
-                })?;
+                port = value
+                    .parse::<u16>()
+                    .map_err(|_| BasakaError::Internal(format!("invalid --port value: {value}")))?;
             }
             "--token-file" => {
-                let value = args.next().ok_or_else(|| {
-                    BasakaError::Internal("--token-file requires a path".into())
-                })?;
+                let value = args
+                    .next()
+                    .ok_or_else(|| BasakaError::Internal("--token-file requires a path".into()))?;
                 token_file = Some(PathBuf::from(value));
             }
             "--help" | "-h" => {
@@ -47,11 +47,7 @@ fn parse_args() -> Result<Cli> {
                 );
                 std::process::exit(0);
             }
-            other => {
-                return Err(BasakaError::Internal(format!(
-                    "unknown argument: {other}"
-                )))
-            }
+            other => return Err(BasakaError::Internal(format!("unknown argument: {other}"))),
         }
     }
     Ok(Cli {
@@ -70,15 +66,8 @@ async fn run() -> Result<()> {
         Some(path) => Some(RepoService::open(path).await?),
         None => None,
     };
-    // Best-effort background reconciliation; the periodic scan is the safety
-    // net for external git operations.
-    let _watcher = service
-        .as_ref()
-        .and_then(|service| basaka_engine::start_watcher(service).ok());
-    let _reconcile = service
-        .as_ref()
-        .map(|service| service.spawn_default_reconciliation());
-
+    // The server owns the background watcher and periodic reconciliation
+    // lifecycle (started on open, replaced on repo switch, stopped on drop).
     let server = start_server(service, cli.port, token).await?;
     let addr = server.addr();
     let line = json!({

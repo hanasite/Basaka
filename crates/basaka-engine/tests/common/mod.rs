@@ -203,9 +203,10 @@ pub async fn http_request(
         .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|code| code.parse::<u16>().ok())
         .unwrap_or(0);
-    let chunked = head
-        .lines()
-        .any(|line| line.to_ascii_lowercase().contains("transfer-encoding: chunked"));
+    let chunked = head.lines().any(|line| {
+        line.to_ascii_lowercase()
+            .contains("transfer-encoding: chunked")
+    });
     let body = if chunked {
         decode_chunked(raw_body)
     } else {
@@ -216,10 +217,7 @@ pub async fn http_request(
 
 fn decode_chunked(mut raw: &str) -> String {
     let mut out = String::new();
-    loop {
-        let Some((size_line, rest)) = raw.split_once("\r\n") else {
-            break;
-        };
+    while let Some((size_line, rest)) = raw.split_once("\r\n") {
         let size = usize::from_str_radix(size_line.trim(), 16).unwrap_or(0);
         if size == 0 {
             break;

@@ -1,6 +1,6 @@
 mod common;
 
-use basaka_core::event::EventEnvelope;
+use basaka_core::event::{EventEnvelope, EventPayload};
 use basaka_engine::start_server;
 use common::{http_request, TestRepo};
 use serde_json::{json, Value};
@@ -139,7 +139,7 @@ async fn rpc_round_trip_open_scan_worktree_list_and_events() {
     let scan = result_ok(&body);
     assert_eq!(scan["changed_count"], 0);
     assert_eq!(scan["trigger"], "manual");
-    assert!(scan["events"].as_array().unwrap().len() >= 1);
+    assert!(!scan["events"].as_array().unwrap().is_empty());
 
     let (status, body) = rpc(addr, Some(token), "worktree.list", json!({})).await;
     assert_eq!(status, 200);
@@ -147,28 +147,69 @@ async fn rpc_round_trip_open_scan_worktree_list_and_events() {
     assert_eq!(worktrees.len(), 1);
     assert_eq!(worktrees[0]["branch_checked_out"], "refs/heads/main");
     assert_eq!(
-        worktrees[0]["head"]["kind"],
-        "branch",
+        worktrees[0]["head"]["kind"], "branch",
         "head: {}",
         worktrees[0]
     );
+    let worktree_id = worktrees[0]["id"].as_str().unwrap().to_string();
 
     let (status, body) = rpc(addr, Some(token), "refs.list", json!({})).await;
     assert_eq!(status, 200);
     let refs = result_ok(&body).as_array().unwrap();
     assert!(refs.iter().any(|entry| entry["name"] == "refs/heads/main"));
 
+    // status.get returns a single Worktree for the requested worktree_id.
+    let (status, body) = rpc(
+        addr,
+        Some(token),
+        "status.get",
+        json!({ "worktree_id": worktree_id }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let worktree_status = result_ok(&body);
+    assert_eq!(worktree_status["id"], worktree_id);
+    assert_eq!(worktree_status["branch_checked_out"], "refs/heads/main");
+    assert_eq!(worktree_status["head"]["kind"], "branch");
+    assert!(worktree_status.get("worktrees").is_none());
+
     let (status, body) = rpc(addr, Some(token), "status.get", json!({})).await;
-    assert_eq!(status, 200);
-    let status_result = result_ok(&body);
-    assert_eq!(status_result["worktrees"].as_array().unwrap().len(), 1);
-    assert!(status_result["latest_seq"].as_i64().unwrap() > 0);
+    assert_eq!(status, 400);
+    assert_eq!(body["error"]["code"], "INVALID_PARAMS");
+
+    let (status, body) = rpc(
+        addr,
+        Some(token),
+        "status.get",
+        json!({ "worktree_id": "w_missing" }),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(body["error"]["code"], "INVALID_PARAMS");
 
     let (status, body) = rpc(addr, Some(token), "graph.page", json!({ "limit": 10 })).await;
-    assert_eq!(status, 200);
-    let commits = result_ok(&body).as_array().unwrap();
+    assert_eq!(status, 200, "{body}");
+    let page = result_ok(&body);
+    let commits = page["commits"].as_array().unwrap();
     assert_eq!(commits.len(), 1);
     assert_eq!(commits[0]["oid"], head);
+    assert!(page["refs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| entry["name"] == "refs/heads/main"));
+    assert!(page.get("next_cursor").is_none());
+
+    // repo_id is accepted and validated when provided.
+    let (status, body) = rpc(
+        addr,
+        Some(token),
+        "graph.page",
+        json!({ "repo_id": "r_not_this_repo", "limit": 10 }),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(body["error"]["code"], "INVALID_PARAMS");
 
     let (status, body) = rpc(addr, Some(token), "diff.commit", json!({ "oid": head })).await;
     assert_eq!(status, 200);
@@ -262,11 +303,37 @@ async fn rpc_worktree_create_and_remove() {
     let created = result_ok(&body);
     assert_eq!(created["branch_checked_out"], "refs/heads/feat");
     assert!(wt_path.is_dir());
+    let worktree_id = created["id"].as_str().unwrap().to_string();
+
+    // diff.worktree accepts worktree_id + scope per spec section 9.
+    TestRepo::write_file_in(&wt_path, "wt.txt", "dirty\n");
+    let (status, body) = rpc(
+        addr,
+        Some(token),
+        "diff.worktree",
+        json!({ "worktree_id": worktree_id, "scope": "all" }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let diffs = result_ok(&body).as_array().unwrap();
+    assert!(diffs.iter().any(|entry| entry["path"] == "wt.txt"));
+
+    // The legacy `worktree` selector without worktree_id is rejected.
+    let (status, body) = rpc(
+        addr,
+        Some(token),
+        "diff.worktree",
+        json!({ "worktree": wt_path.to_string_lossy(), "scope": "all" }),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(body["error"]["code"], "INVALID_PARAMS");
 
     let (status, body) = rpc(addr, Some(token), "worktree.list", json!({})).await;
     assert_eq!(status, 200);
     assert_eq!(result_ok(&body).as_array().unwrap().len(), 2);
 
+    // The legacy path-based remove shape is rejected.
     let (status, body) = rpc(
         addr,
         Some(token),
@@ -274,7 +341,19 @@ async fn rpc_worktree_create_and_remove() {
         json!({ "path": wt_path.to_string_lossy() }),
     )
     .await;
+    assert_eq!(status, 400);
+    assert_eq!(body["error"]["code"], "INVALID_PARAMS");
+
+    // remove by worktree_id per spec section 9; force works for the dirty dir.
+    let (status, body) = rpc(
+        addr,
+        Some(token),
+        "worktree.remove",
+        json!({ "worktree_id": worktree_id, "force": true }),
+    )
+    .await;
     assert_eq!(status, 200, "{body}");
+    assert_eq!(result_ok(&body)["removed"], true);
     assert!(!wt_path.exists());
 
     let (status, body) = rpc(addr, Some(token), "worktree.list", json!({})).await;
@@ -308,7 +387,7 @@ async fn rpc_merge_flow_over_http() {
     let (status, body) = rpc(
         addr,
         Some(token),
-        "merge.create",
+        "merge.preflight",
         json!({
             "source_ref": "feat",
             "target_ref": "main",
@@ -317,19 +396,9 @@ async fn rpc_merge_flow_over_http() {
     )
     .await;
     assert_eq!(status, 200, "{body}");
-    let gate = result_ok(&body);
-    assert_eq!(gate["state"], "draft");
-    let gate_id = gate["id"].as_str().unwrap().to_string();
-
-    let (status, body) = rpc(
-        addr,
-        Some(token),
-        "merge.preflight",
-        json!({ "gate_id": gate_id }),
-    )
-    .await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(result_ok(&body)["state"], "ready");
+    let preflighted = result_ok(&body);
+    assert_eq!(preflighted["state"], "ready");
+    let gate_id = preflighted["id"].as_str().unwrap().to_string();
 
     let (status, body) = rpc(
         addr,
@@ -360,6 +429,245 @@ async fn rpc_merge_flow_over_http() {
     assert_eq!(gates.len(), 1);
     assert_eq!(gates[0]["state"], "merged");
 
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn rpc_graph_page_cursor_pagination_and_diff_branch_optional_base() {
+    let repo = TestRepo::with_initial_commit();
+    repo.commit_file("second.txt", "2\n", "second");
+    let head = repo.commit_file("third.txt", "3\n", "third");
+    repo.git_ok(&["branch", "feat", "HEAD~1"]);
+    let token = "graph-token";
+    let server = start_server(None, 0, token.to_string()).await.unwrap();
+    let addr = server.addr();
+
+    let (status, body) = rpc(
+        addr,
+        Some(token),
+        "repo.open",
+        json!({ "path": repo.path().to_string_lossy() }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    result_ok(&body);
+
+    let (status, body) = rpc(addr, Some(token), "graph.page", json!({ "limit": 2 })).await;
+    assert_eq!(status, 200, "{body}");
+    let first = result_ok(&body);
+    let commits = first["commits"].as_array().unwrap();
+    assert_eq!(commits.len(), 2);
+    assert_eq!(commits[0]["oid"], head);
+    let cursor = first["next_cursor"].as_str().unwrap().to_string();
+
+    let (status, body) = rpc(
+        addr,
+        Some(token),
+        "graph.page",
+        json!({ "tip": "HEAD", "before_oid": cursor, "limit": 2 }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let second = result_ok(&body);
+    let commits = second["commits"].as_array().unwrap();
+    assert_eq!(commits.len(), 1);
+    assert_eq!(commits[0]["subject"], "initial");
+    assert!(second.get("next_cursor").is_none());
+
+    // diff.branch: base is optional and defaults to the main worktree HEAD.
+    let (status, body) = rpc(
+        addr,
+        Some(token),
+        "diff.branch",
+        json!({ "branch": "feat" }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(result_ok(&body).is_array());
+    let (status, body) = rpc(
+        addr,
+        Some(token),
+        "diff.branch",
+        json!({ "branch": "feat", "base": "main" }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(result_ok(&body).is_array());
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn rpc_additive_merge_methods_still_work() {
+    let repo = TestRepo::with_initial_commit();
+    repo.git_ok(&["checkout", "-q", "-b", "feat"]);
+    repo.commit_file("feat.txt", "feat\n", "feat change");
+    repo.git_ok(&["checkout", "-q", "main"]);
+    let token = "additive-merge-token";
+    let server = start_server(None, 0, token.to_string()).await.unwrap();
+    let addr = server.addr();
+
+    let (status, body) = rpc(
+        addr,
+        Some(token),
+        "repo.open",
+        json!({ "path": repo.path().to_string_lossy() }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    result_ok(&body);
+
+    let (status, body) = rpc(
+        addr,
+        Some(token),
+        "merge.create",
+        json!({
+            "source_ref": "feat",
+            "target_ref": "main",
+            "strategy": "merge_commit"
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let created = result_ok(&body);
+    assert_eq!(created["state"], "draft");
+    let gate_id = created["id"].as_str().unwrap().to_string();
+
+    let (status, body) = rpc(
+        addr,
+        Some(token),
+        "merge.get",
+        json!({ "gate_id": gate_id }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(result_ok(&body)["state"], "draft");
+
+    // Legacy gate_id preflight still works as an additive method.
+    let (status, body) = rpc(
+        addr,
+        Some(token),
+        "merge.preflight",
+        json!({ "gate_id": gate_id }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(result_ok(&body)["state"], "ready");
+
+    let (status, body) = rpc(
+        addr,
+        Some(token),
+        "merge.reject",
+        json!({ "gate_id": gate_id, "reason": "not now" }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(result_ok(&body)["state"], "rejected");
+
+    let (status, body) = rpc(addr, Some(token), "merge.list", json!({})).await;
+    assert_eq!(status, 200);
+    assert_eq!(result_ok(&body).as_array().unwrap().len(), 1);
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn rpc_repo_open_starts_background_monitoring() {
+    let repo = TestRepo::with_initial_commit();
+    let token = "watch-token";
+    let server = start_server(None, 0, token.to_string()).await.unwrap();
+    let addr = server.addr();
+
+    let (status, body) = rpc(
+        addr,
+        Some(token),
+        "repo.open",
+        json!({ "path": repo.path().to_string_lossy() }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    result_ok(&body);
+
+    // No --repo and no repo.scan: the watcher/periodic task started by
+    // repo.open must notice an external commit on its own.
+    let new_oid = repo.commit_file("external.txt", "external\n", "external commit");
+    let found = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let (status, body) = rpc(
+                addr,
+                Some(token),
+                "events.subscribe",
+                json!({ "since_seq": 0, "limit": 1000 }),
+            )
+            .await;
+            if status == 200 {
+                let events: Vec<EventEnvelope> =
+                    serde_json::from_value(body["result"].clone()).unwrap();
+                let saw_commit = events.iter().any(|event| {
+                    matches!(
+                        &event.payload,
+                        EventPayload::CommitCreated(payload) if payload.oid == new_oid
+                    )
+                });
+                let saw_ref = events.iter().any(|event| {
+                    matches!(
+                        &event.payload,
+                        EventPayload::RefUpdated(payload)
+                            if payload.new_oid.as_deref() == Some(new_oid.as_str())
+                    )
+                });
+                if saw_commit && saw_ref {
+                    return true;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        found,
+        "repo.open must start watcher/reconciliation without --repo or repo.scan"
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn rpc_repo_open_switch_stops_previous_background_tasks() {
+    let repo_a = TestRepo::with_initial_commit();
+    let repo_b = TestRepo::with_initial_commit();
+    let token = "switch-token";
+    let server = start_server(None, 0, token.to_string()).await.unwrap();
+    let addr = server.addr();
+
+    for repo in [&repo_a, &repo_b] {
+        let (status, body) = rpc(
+            addr,
+            Some(token),
+            "repo.open",
+            json!({ "path": repo.path().to_string_lossy() }),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        result_ok(&body);
+    }
+
+    // Let any debounce queued during open settle, then snapshot repo_a's log.
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    let store_a = basaka_engine::EventStore::open(
+        repo_a.path().join(".git").join(".basaka").join("state.db"),
+    )
+    .unwrap();
+    let before = store_a.latest_seq().unwrap();
+    repo_a.commit_file("after-switch.txt", "x\n", "after switch");
+    // A leaked watcher scans after the 300ms debounce; periodic reconciliation
+    // would fire at 5s.
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    let after = store_a.latest_seq().unwrap();
+    assert_eq!(
+        before, after,
+        "previous repository's watcher/reconciliation must stop after repo.open switch"
+    );
     server.shutdown().await;
 }
 

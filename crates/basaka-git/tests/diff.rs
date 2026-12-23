@@ -1,6 +1,8 @@
 mod common;
 
-use basaka_git::{diff_branch, diff_worktree, open, DiffLineKind, DiffScope, FileDiff};
+use basaka_git::{
+    diff_branch, diff_worktree, open, DiffLineKind, DiffScope, FileDiff, UNTRACKED_MAX_BYTES,
+};
 
 use common::TestRepo;
 
@@ -214,6 +216,20 @@ fn diff_worktree_all_on_unborn_repository() {
     let all = diff_worktree(t.path(), DiffScope::All).unwrap();
     assert_eq!(paths(&all), vec!["a.txt", "u.txt"]);
     assert_eq!(all[1].hunks[0].lines[0].text, "untracked");
+}
+
+#[test]
+fn diff_worktree_marks_large_untracked_file_as_binary_without_text_diff() {
+    let t = TestRepo::new();
+    t.commit_file("x.txt", "x\n", "x");
+    let big_len = UNTRACKED_MAX_BYTES as usize + 1024;
+    let big = vec![b'a'; big_len];
+    std::fs::write(t.path().join("big.txt"), &big).unwrap();
+
+    let all = diff_worktree(t.path(), DiffScope::All).unwrap();
+    let entry = all.iter().find(|d| d.path == "big.txt").unwrap();
+    assert!(entry.binary, "over-cap untracked file must be flagged");
+    assert!(entry.hunks.is_empty());
 }
 
 #[test]

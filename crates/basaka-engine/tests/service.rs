@@ -15,7 +15,10 @@ fn payload_types(events: &[basaka_core::event::EventEnvelope]) -> Vec<&'static s
 async fn open_emits_repo_opened_and_baseline_projection() {
     let repo = TestRepo::with_initial_commit();
     let service = RepoService::open(repo.path()).await.unwrap();
-    let events = service.store().replay(1, service.store().latest_seq().unwrap()).unwrap();
+    let events = service
+        .store()
+        .replay(1, service.store().latest_seq().unwrap())
+        .unwrap();
     assert_eq!(events[0].payload.event_type(), "repo.opened");
     match &events[0].payload {
         EventPayload::RepoOpened(p) => {
@@ -30,7 +33,10 @@ async fn open_emits_repo_opened_and_baseline_projection() {
     let types = payload_types(&events);
     assert!(types.contains(&"ref.updated"));
     assert!(types.contains(&"worktree.created"));
-    assert_eq!(events.last().unwrap().payload.event_type(), "repo.scan_completed");
+    assert_eq!(
+        events.last().unwrap().payload.event_type(),
+        "repo.scan_completed"
+    );
 
     let snapshot = service.store().resync(Some(service.repo_id())).unwrap();
     assert_eq!(snapshot.repos.len(), 1);
@@ -51,7 +57,10 @@ async fn external_commit_is_detected_by_scan_now() {
     assert_ne!(old_oid, new_oid);
 
     let report = service.scan_now(ScanTrigger::Manual).await.unwrap();
-    let after = service.store().replay(baseline + 1, service.store().latest_seq().unwrap()).unwrap();
+    let after = service
+        .store()
+        .replay(baseline + 1, service.store().latest_seq().unwrap())
+        .unwrap();
     assert_eq!(report.changed_count, 3);
 
     let ref_events: Vec<_> = after
@@ -77,7 +86,9 @@ async fn external_commit_is_detected_by_scan_now() {
     assert_eq!(commit_events[0].oid, new_oid);
     assert_eq!(commit_events[0].parents, vec![old_oid.clone()]);
     assert_eq!(commit_events[0].subject, "external commit");
-    assert!(commit_events[0].refs.contains(&"refs/heads/main".to_string()));
+    assert!(commit_events[0]
+        .refs
+        .contains(&"refs/heads/main".to_string()));
 
     let head_events: Vec<_> = after
         .iter()
@@ -98,7 +109,10 @@ async fn external_commit_is_detected_by_scan_now() {
         }
         other => panic!("unexpected payload {other:?}"),
     }
-    assert_eq!(service.store().refs(service.repo_id()).unwrap()[0].target_oid, new_oid);
+    assert_eq!(
+        service.store().refs(service.repo_id()).unwrap()[0].target_oid,
+        new_oid
+    );
 
     // Nothing changed: next scan emits only scan_completed.
     let quiet = service.scan_now(ScanTrigger::Periodic).await.unwrap();
@@ -155,7 +169,10 @@ async fn dirty_worktree_changes_emit_dirty_events() {
         .collect();
     assert_eq!(dirty.len(), 1);
     assert!(!dirty[0].dirty);
-    assert_eq!((dirty[0].staged, dirty[0].unstaged, dirty[0].untracked), (0, 0, 0));
+    assert_eq!(
+        (dirty[0].staged, dirty[0].unstaged, dirty[0].untracked),
+        (0, 0, 0)
+    );
     // Unborn repo becomes born: ref.updated + head_changed + commit.created.
     let types = payload_types(&report.events);
     assert!(types.contains(&"ref.updated"));
@@ -173,9 +190,15 @@ async fn worktree_create_and_remove_emit_events() {
         start_ref: None,
     };
     let created = service.worktree_create(&wt_path, spec).await.unwrap();
-    assert_eq!(created.branch_checked_out.as_deref(), Some("refs/heads/feat"));
+    assert_eq!(
+        created.branch_checked_out.as_deref(),
+        Some("refs/heads/feat")
+    );
 
-    let events = service.store().replay(1, service.store().latest_seq().unwrap()).unwrap();
+    let events = service
+        .store()
+        .replay(1, service.store().latest_seq().unwrap())
+        .unwrap();
     let created_events: Vec<_> = events
         .iter()
         .filter_map(|e| match &e.payload {
@@ -201,7 +224,10 @@ async fn worktree_create_and_remove_emit_events() {
         .expect("feat ref projected");
     assert_eq!(feat_ref.target_oid, created.head.oid().unwrap());
 
-    assert_eq!(service.store().worktrees(service.repo_id()).unwrap().len(), 2);
+    assert_eq!(
+        service.store().worktrees(service.repo_id()).unwrap().len(),
+        2
+    );
 
     // An external commit in the linked worktree moves its ref and head.
     TestRepo::write_file_in(&wt_path, "feat.txt", "feature\n");
@@ -214,7 +240,10 @@ async fn worktree_create_and_remove_emit_events() {
     assert!(types.contains(&"commit.created"));
 
     service.worktree_remove(&wt_path, false).await.unwrap();
-    let events = service.store().replay(1, service.store().latest_seq().unwrap()).unwrap();
+    let events = service
+        .store()
+        .replay(1, service.store().latest_seq().unwrap())
+        .unwrap();
     let removed: Vec<_> = events
         .iter()
         .filter_map(|e| match &e.payload {
@@ -224,7 +253,10 @@ async fn worktree_create_and_remove_emit_events() {
         .collect();
     assert_eq!(removed.len(), 1);
     assert_eq!(removed[0].worktree_id, created.id);
-    assert_eq!(service.store().worktrees(service.repo_id()).unwrap().len(), 1);
+    assert_eq!(
+        service.store().worktrees(service.repo_id()).unwrap().len(),
+        1
+    );
     // The branch survives worktree removal.
     assert!(service
         .store()
@@ -245,13 +277,19 @@ async fn write_ops_verify_snapshot_and_report_conflict() {
         branch: WorktreeBranch::New("late".into()),
         start_ref: None,
     };
-    let err = service.worktree_create(&wt_path, spec.clone()).await.unwrap_err();
+    let err = service
+        .worktree_create(&wt_path, spec.clone())
+        .await
+        .unwrap_err();
     assert_eq!(err.code(), "CONFLICT_STATE_CHANGED");
     assert!(!wt_path.exists());
 
     service.scan_now(ScanTrigger::Manual).await.unwrap();
     let created = service.worktree_create(&wt_path, spec).await.unwrap();
-    assert_eq!(created.branch_checked_out.as_deref(), Some("refs/heads/late"));
+    assert_eq!(
+        created.branch_checked_out.as_deref(),
+        Some("refs/heads/late")
+    );
 }
 
 #[tokio::test]
@@ -293,7 +331,10 @@ async fn stale_lock_from_dead_pid_is_recovered() {
 
     let report = service.scan_now(ScanTrigger::Manual).await.unwrap();
     assert_eq!(report.changed_count, 0);
-    assert!(!lock_path.exists(), "stale lock removed and guard cleaned up");
+    assert!(
+        !lock_path.exists(),
+        "stale lock removed and guard cleaned up"
+    );
 
     // Explicit recovery helper reports false for a live owner, true for dead.
     std::fs::write(&lock_path, format!("{}\n1700000000\n", u32::MAX)).unwrap();
@@ -316,9 +357,10 @@ async fn periodic_reconciliation_detects_external_commit() {
         loop {
             let latest = service.store().latest_seq().unwrap();
             let events = service.store().replay(1, latest).unwrap();
-            if events.iter().any(|e| {
-                matches!(&e.payload, EventPayload::CommitCreated(p) if p.oid == new_oid)
-            }) {
+            if events
+                .iter()
+                .any(|e| matches!(&e.payload, EventPayload::CommitCreated(p) if p.oid == new_oid))
+            {
                 return true;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -355,9 +397,9 @@ async fn watcher_triggers_scan_on_worktree_change() {
         loop {
             let latest = service.store().latest_seq().unwrap();
             let events = service.store().replay(1, latest).unwrap();
-            let dirty = events.iter().any(|e| {
-                matches!(&e.payload, EventPayload::WorktreeDirtyChanged(p) if p.untracked == 1)
-            });
+            let dirty = events.iter().any(
+                |e| matches!(&e.payload, EventPayload::WorktreeDirtyChanged(p) if p.untracked == 1),
+            );
             let watcher_scan = events.iter().any(|e| {
                 matches!(
                     &e.payload,
@@ -420,7 +462,10 @@ async fn graph_page_returns_commits_and_emits_graph_loaded() {
     let paged = service.graph_page(None, 1, 0).await.unwrap();
     assert_eq!(paged.len(), 1);
 
-    let events = service.store().replay(1, service.store().latest_seq().unwrap()).unwrap();
+    let events = service
+        .store()
+        .replay(1, service.store().latest_seq().unwrap())
+        .unwrap();
     let loaded: Vec<_> = events
         .iter()
         .filter_map(|e| match &e.payload {
@@ -473,7 +518,9 @@ async fn projection_rebuild_matches_service_incremental_state() {
 async fn external_checkout_updates_branch_checked_out() {
     let repo = TestRepo::with_initial_commit();
     let service = RepoService::open(repo.path()).await.unwrap();
-    let wid = service.store().worktrees(service.repo_id()).unwrap()[0].id.clone();
+    let wid = service.store().worktrees(service.repo_id()).unwrap()[0]
+        .id
+        .clone();
     assert_eq!(
         service.store().worktrees(service.repo_id()).unwrap()[0]
             .branch_checked_out

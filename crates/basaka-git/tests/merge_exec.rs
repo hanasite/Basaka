@@ -1,8 +1,8 @@
 mod common;
 
 use basaka_git::{
-    commit_tree, current_ref_oid, git_commit, git_merge_no_ff, git_merge_squash,
-    merge_in_progress, update_ref_cas,
+    commit_tree, current_ref_oid, git_commit, git_merge_no_ff, git_merge_squash, merge_in_progress,
+    update_ref_cas,
 };
 use common::TestRepo;
 
@@ -29,8 +29,22 @@ fn commit_tree_is_deterministic_and_cas_writes_ref() {
         .unwrap()
         .trim()
         .to_string();
-    let first = commit_tree(repo.path(), &tree, &[&main, &feat], "Merge feat", Some(DATE)).unwrap();
-    let second = commit_tree(repo.path(), &tree, &[&main, &feat], "Merge feat", Some(DATE)).unwrap();
+    let first = commit_tree(
+        repo.path(),
+        &tree,
+        &[&main, &feat],
+        "Merge feat",
+        Some(DATE),
+    )
+    .unwrap();
+    let second = commit_tree(
+        repo.path(),
+        &tree,
+        &[&main, &feat],
+        "Merge feat",
+        Some(DATE),
+    )
+    .unwrap();
     assert_eq!(first, second);
     let shape = basaka_git::commit_shape(repo.path(), &first).unwrap();
     assert_eq!(shape.tree_oid, tree);
@@ -39,17 +53,23 @@ fn commit_tree_is_deterministic_and_cas_writes_ref() {
     let wrong_old = update_ref_cas(repo.path(), "refs/heads/main", &first, &feat).unwrap();
     assert_ne!(wrong_old.code, 0);
     assert_eq!(
-        current_ref_oid(repo.path(), "refs/heads/main").unwrap().as_deref(),
+        current_ref_oid(repo.path(), "refs/heads/main")
+            .unwrap()
+            .as_deref(),
         Some(main.as_str())
     );
 
     let ok = update_ref_cas(repo.path(), "refs/heads/main", &first, &main).unwrap();
     assert_eq!(ok.code, 0, "{}", ok.stderr);
     assert_eq!(
-        current_ref_oid(repo.path(), "refs/heads/main").unwrap().as_deref(),
+        current_ref_oid(repo.path(), "refs/heads/main")
+            .unwrap()
+            .as_deref(),
         Some(first.as_str())
     );
-    assert!(current_ref_oid(repo.path(), "refs/heads/missing").unwrap().is_none());
+    assert!(current_ref_oid(repo.path(), "refs/heads/missing")
+        .unwrap()
+        .is_none());
 }
 
 #[test]
@@ -68,8 +88,7 @@ fn merge_no_ff_matches_predicted_commit_oid() {
         .trim()
         .to_string();
     let message = "Merge branch 'feat' into main";
-    let predicted =
-        commit_tree(repo.path(), &tree, &[&main, &feat], message, Some(DATE)).unwrap();
+    let predicted = commit_tree(repo.path(), &tree, &[&main, &feat], message, Some(DATE)).unwrap();
     assert!(!merge_in_progress(repo.path()).unwrap());
     let out = git_merge_no_ff(repo.path(), &feat, message, DATE).unwrap();
     assert_eq!(out.code, 0, "{}", out.stderr);

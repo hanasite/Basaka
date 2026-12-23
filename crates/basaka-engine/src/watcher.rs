@@ -100,11 +100,9 @@ impl WatchFilter {
         if let Some(rel) = strip_root(path, &worktrees_dir) {
             let mut components = rel.components();
             return match (components.next(), components.next(), components.next()) {
-                (
-                    Some(Component::Normal(_)),
-                    Some(Component::Normal(name)),
-                    None,
-                ) => name == "index",
+                (Some(Component::Normal(_)), Some(Component::Normal(name)), None) => {
+                    name == "index"
+                }
                 _ => false,
             };
         }
@@ -150,18 +148,19 @@ pub fn start_watcher_with_debounce(
 
     let (tx, mut rx) = mpsc::unbounded_channel::<()>();
     let callback_filter = filter.clone();
-    let mut watcher = notify::recommended_watcher(move |event: std::result::Result<Event, notify::Error>| {
-        if let Ok(event) = event {
-            if event
-                .paths
-                .iter()
-                .any(|path| !callback_filter.is_ignored(path))
-            {
-                let _ = tx.send(());
+    let mut watcher =
+        notify::recommended_watcher(move |event: std::result::Result<Event, notify::Error>| {
+            if let Ok(event) = event {
+                if event
+                    .paths
+                    .iter()
+                    .any(|path| !callback_filter.is_ignored(path))
+                {
+                    let _ = tx.send(());
+                }
             }
-        }
-    })
-    .map_err(|err| BasakaError::Internal(format!("watcher start failed: {err}")))?;
+        })
+        .map_err(|err| BasakaError::Internal(format!("watcher start failed: {err}")))?;
 
     watcher
         .watch(&common_dir, RecursiveMode::Recursive)
@@ -181,7 +180,9 @@ pub fn start_watcher_with_debounce(
             tokio::time::sleep(debounce).await;
             // Coalesce everything that arrived during the window and scan.
             while rx.try_recv().is_ok() {}
-            let _ = svc.scan_now(basaka_core::worktree::ScanTrigger::Watcher).await;
+            let _ = svc
+                .scan_now(basaka_core::worktree::ScanTrigger::Watcher)
+                .await;
         }
     });
 
@@ -214,10 +215,7 @@ mod tests {
         WatchFilter {
             state_dir: PathBuf::from("/work/repo/.git/.basaka"),
             common_dir: PathBuf::from("/work/repo/.git"),
-            worktree_roots: vec![
-                PathBuf::from("/work/repo"),
-                PathBuf::from("/work/wt1"),
-            ],
+            worktree_roots: vec![PathBuf::from("/work/repo"), PathBuf::from("/work/wt1")],
             ignores: BUILTIN_IGNORES.iter().map(|s| s.to_string()).collect(),
         }
     }
@@ -233,7 +231,7 @@ mod tests {
 
         assert!(!filter.is_ignored(Path::new("/work/repo/index.js")));
         assert!(!filter.is_ignored(Path::new("/work/repo/index.html")));
-        assert!(!filter.is_ignored(Path::new("/work/repo/" )));
+        assert!(!filter.is_ignored(Path::new("/work/repo/")));
         assert!(!filter.is_ignored(Path::new("/work/repo/index")));
         assert!(!filter.is_ignored(Path::new("/work/wt1/index.js")));
         assert!(!filter.is_ignored(Path::new("/work/repo/src/lib.rs")));

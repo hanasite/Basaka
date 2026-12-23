@@ -14,6 +14,6 @@ pub use server::{
     load_or_create_token, resolve_token_file, start_server, RunningServer, DEFAULT_EVENT_LIMIT,
     MAX_EVENT_LIMIT,
 };
-pub use service::{RepoService, ScanReport, StatusResult, DEFAULT_RECONCILE_INTERVAL};
+pub use service::{GraphPage, RepoService, ScanReport, StatusResult, DEFAULT_RECONCILE_INTERVAL};
 pub use store::{EventStore, NewEvent, Snapshot};
 pub use watcher::{start_watcher, start_watcher_with_debounce, RepoWatcher, DEFAULT_DEBOUNCE};

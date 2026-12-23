@@ -509,9 +509,7 @@ impl EventStore {
         let conn = self.lock_conn()?;
         query_envelopes(
             &conn,
-            &format!(
-                "SELECT {EVENT_COLUMNS} FROM events WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2"
-            ),
+            &format!("SELECT {EVENT_COLUMNS} FROM events WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2"),
             params![after_seq, limit as i64],
         )
     }
@@ -631,7 +629,9 @@ impl EventStore {
         let mut stmt = conn
             .prepare("SELECT oid, repo_id, parents, author_ts, committer_ts, subject, refs FROM commits WHERE repo_id = ?1 ORDER BY oid")
             .map_err(sql_err)?;
-        let iter = stmt.query_map(params![repo_id], commit_from_row).map_err(sql_err)?;
+        let iter = stmt
+            .query_map(params![repo_id], commit_from_row)
+            .map_err(sql_err)?;
         let mut rows = Vec::new();
         for row in iter {
             rows.push(row.map_err(sql_err)?);
@@ -700,7 +700,9 @@ fn query_repos(conn: &Connection, repo_id: Option<&str>) -> Result<Vec<RepoRow>>
             let mut stmt = conn
                 .prepare("SELECT id, root_path, git_dir, common_dir, is_bare, is_unborn, git_version, problem FROM repos WHERE id = ?1")
                 .map_err(sql_err)?;
-            let mut iter = stmt.query_map(params![id], repo_from_row).map_err(sql_err)?;
+            let mut iter = stmt
+                .query_map(params![id], repo_from_row)
+                .map_err(sql_err)?;
             if let Some(row) = iter.next() {
                 rows.push(row.map_err(sql_err)?);
             }
@@ -724,16 +726,22 @@ fn query_worktrees(conn: &Connection, repo_id: Option<&str>) -> Result<Vec<Workt
     match repo_id {
         Some(id) => {
             let mut stmt = conn
-                .prepare(&format!("SELECT {COLS} FROM worktrees WHERE repo_id = ?1 ORDER BY id"))
+                .prepare(&format!(
+                    "SELECT {COLS} FROM worktrees WHERE repo_id = ?1 ORDER BY id"
+                ))
                 .map_err(sql_err)?;
-            let iter = stmt.query_map(params![id], worktree_from_row).map_err(sql_err)?;
+            let iter = stmt
+                .query_map(params![id], worktree_from_row)
+                .map_err(sql_err)?;
             for row in iter {
                 rows.push(row.map_err(sql_err)?);
             }
         }
         None => {
             let mut stmt = conn
-                .prepare(&format!("SELECT {COLS} FROM worktrees ORDER BY repo_id, id"))
+                .prepare(&format!(
+                    "SELECT {COLS} FROM worktrees ORDER BY repo_id, id"
+                ))
                 .map_err(sql_err)?;
             let iter = stmt.query_map([], worktree_from_row).map_err(sql_err)?;
             for row in iter {
@@ -775,16 +783,22 @@ fn query_merge_gates(conn: &Connection, repo_id: Option<&str>) -> Result<Vec<Mer
     match repo_id {
         Some(id) => {
             let mut stmt = conn
-                .prepare(&format!("SELECT {COLS} FROM merge_gates WHERE repo_id = ?1 ORDER BY id"))
+                .prepare(&format!(
+                    "SELECT {COLS} FROM merge_gates WHERE repo_id = ?1 ORDER BY id"
+                ))
                 .map_err(sql_err)?;
-            let iter = stmt.query_map(params![id], merge_gate_from_row).map_err(sql_err)?;
+            let iter = stmt
+                .query_map(params![id], merge_gate_from_row)
+                .map_err(sql_err)?;
             for row in iter {
                 rows.push(row.map_err(sql_err)?);
             }
         }
         None => {
             let mut stmt = conn
-                .prepare(&format!("SELECT {COLS} FROM merge_gates ORDER BY repo_id, id"))
+                .prepare(&format!(
+                    "SELECT {COLS} FROM merge_gates ORDER BY repo_id, id"
+                ))
                 .map_err(sql_err)?;
             let iter = stmt.query_map([], merge_gate_from_row).map_err(sql_err)?;
             for row in iter {
@@ -802,7 +816,9 @@ fn query_lane_display(conn: &Connection, repo_id: Option<&str>) -> Result<Vec<La
             let mut stmt = conn
                 .prepare("SELECT key, title, color, order_num, hidden FROM lanes_display WHERE repo_id = ?1 ORDER BY key")
                 .map_err(sql_err)?;
-            let iter = stmt.query_map(params![id], lane_display_from_row).map_err(sql_err)?;
+            let iter = stmt
+                .query_map(params![id], lane_display_from_row)
+                .map_err(sql_err)?;
             for row in iter {
                 rows.push(row.map_err(sql_err)?);
             }

@@ -87,6 +87,37 @@ impl GitCmd {
         Ok(out)
     }
 
+    /// Build the configured `git` command. Inherited `GIT_*` repository
+    /// overrides are cleared so every call operates on `cwd` only, and
+    /// `GIT_OPTIONAL_LOCKS=0` keeps read-only commands (notably `status`)
+    /// from taking the index lock or refreshing the index stat cache.
+    fn build_command(&self, args: &[&str], stdin_piped: bool) -> Command {
+        let mut command = Command::new("git");
+        command
+            .args(args)
+            .current_dir(&self.cwd)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_COMMON_DIR")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("LC_ALL", "C")
+            .env("LANG", "C");
+        for (key, value) in &self.envs {
+            command.env(key, value);
+        }
+        command
+            .stdin(if stdin_piped {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    }
+
     fn run_with_stdin(&self, args: &[&str], input: Option<&[u8]>) -> Result<CmdOutput> {
         if !self.cwd.is_dir() {
             return Err(BasakaError::Io(std::io::Error::new(
@@ -95,25 +126,7 @@ impl GitCmd {
             )));
         }
 
-        let mut command = Command::new("git");
-        command
-            .args(args)
-            .current_dir(&self.cwd)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("LC_ALL", "C")
-            .env("LANG", "C");
-        for (key, value) in &self.envs {
-            command.env(key, value);
-        }
-        command
-            .stdin(if input.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
+        let mut command = self.build_command(args, input.is_some());
         let mut child = command.spawn().map_err(map_spawn_error)?;
 
         if let Some(bytes) = input {
@@ -192,5 +205,43 @@ fn map_spawn_error(err: std::io::Error) -> BasakaError {
         BasakaError::GitNotFound
     } else {
         BasakaError::Io(err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::ffi::OsString;
+
+    #[test]
+    fn command_sets_optional_locks_and_clears_inherited_git_env() {
+        let cmd = GitCmd::new(".");
+        let command = cmd.build_command(&["status"], false);
+        let envs: HashMap<OsString, Option<OsString>> = command
+            .get_envs()
+            .map(|(key, value)| (key.to_os_string(), value.map(|v| v.to_os_string())))
+            .collect();
+
+        assert_eq!(
+            envs.get(&OsString::from("GIT_OPTIONAL_LOCKS")),
+            Some(&Some(OsString::from("0")))
+        );
+        assert_eq!(
+            envs.get(&OsString::from("GIT_TERMINAL_PROMPT")),
+            Some(&Some(OsString::from("0")))
+        );
+        for key in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+        ] {
+            assert_eq!(
+                envs.get(&OsString::from(key)),
+                Some(&None),
+                "{key} must be removed from the spawned git environment"
+            );
+        }
     }
 }

@@ -351,12 +351,7 @@ pub fn apply(conn: &Connection, env: &EventEnvelope) -> Result<()> {
     Ok(())
 }
 
-fn set_gate_state(
-    conn: &Connection,
-    seq: i64,
-    gate_id: &str,
-    state: MergeGateState,
-) -> Result<()> {
+fn set_gate_state(conn: &Connection, seq: i64, gate_id: &str, state: MergeGateState) -> Result<()> {
     conn.execute(
         "UPDATE merge_gates SET state = ?1, updated_seq = ?2 WHERE id = ?3",
         params![enum_str(&state)?, seq, gate_id],
@@ -394,11 +389,7 @@ fn apply_gate_merged(conn: &Connection, seq: i64, p: &MergeGateMergedPayload) ->
     Ok(())
 }
 
-fn apply_gate_recovered(
-    conn: &Connection,
-    seq: i64,
-    p: &MergeGateRecoveredPayload,
-) -> Result<()> {
+fn apply_gate_recovered(conn: &Connection, seq: i64, p: &MergeGateRecoveredPayload) -> Result<()> {
     conn.execute(
         "UPDATE merge_gates SET state = ?1, updated_seq = ?2 WHERE id = ?3",
         params![enum_str(&p.resolved_to)?, seq, p.gate_id],
@@ -453,8 +444,9 @@ pub(crate) fn repo_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RepoRow
 
 pub(crate) fn worktree_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorktreeRow> {
     let head_json: String = row.get(4)?;
-    let head = serde_json::from_str::<HeadState>(&head_json)
-        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(e)))?;
+    let head = serde_json::from_str::<HeadState>(&head_json).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(e))
+    })?;
     Ok(WorktreeRow {
         id: row.get(0)?,
         repo_id: row.get(1)?,
@@ -471,8 +463,9 @@ pub(crate) fn worktree_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Wor
 
 pub(crate) fn ref_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RefRow> {
     let kind_raw: String = row.get(2)?;
-    let kind = enum_from_str::<RefKind>(&kind_raw)
-        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(e)))?;
+    let kind = enum_from_str::<RefKind>(&kind_raw).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(e))
+    })?;
     Ok(RefRow {
         repo_id: row.get(0)?,
         name: row.get(1)?,
@@ -524,7 +517,9 @@ pub(crate) fn merge_gate_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<M
     })
 }
 
-pub(crate) fn lane_display_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LaneDisplayConfig> {
+pub(crate) fn lane_display_from_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<LaneDisplayConfig> {
     Ok(LaneDisplayConfig {
         key: row.get(0)?,
         title: row.get(1)?,

@@ -54,59 +54,25 @@ impl RepoService {
         target_ref: &str,
         strategy: MergeStrategy,
     ) -> Result<MergeGate> {
-        let source_ref = normalize_ref(source_ref);
-        let target_ref = normalize_ref(target_ref);
-        if source_ref.trim().is_empty()
-            || target_ref.trim().is_empty()
-            || source_ref == "refs/heads/"
-            || target_ref == "refs/heads/"
-        {
-            return Err(BasakaError::Internal(
-                "source_ref and target_ref must be non-empty ref names".into(),
-            ));
-        }
+        let source_ref = source_ref.to_string();
+        let target_ref = target_ref.to_string();
+        self.run_locked(move |service| create_locked(service, &source_ref, &target_ref, strategy))
+            .await
+    }
+
+    /// Single-call `merge.preflight` from GIT_ENGINE_SPEC section 9: create a
+    /// gate and run its preflight under one lock acquisition.
+    pub async fn merge_preflight_new(
+        &self,
+        source_ref: &str,
+        target_ref: &str,
+        strategy: MergeStrategy,
+    ) -> Result<MergeGate> {
+        let source_ref = source_ref.to_string();
+        let target_ref = target_ref.to_string();
         self.run_locked(move |service| {
-            let now = utc_now();
-            let id = format!("mg_{}", Uuid::new_v4().simple());
-            let gate = MergeGate {
-                id: id.clone(),
-                repo_id: service.repo_id().to_string(),
-                source_ref: source_ref.clone(),
-                target_ref: target_ref.clone(),
-                source_oid: None,
-                target_oid: None,
-                merge_base: None,
-                strategy,
-                snapshot: None,
-                state: MergeGateState::Draft,
-                created_at: now,
-                updated_at: now,
-                approved_by: None,
-                result_oid: None,
-                failure: None,
-            };
-            let record = MergeGateRecord {
-                gate,
-                intent: None,
-                notes: Vec::new(),
-            };
-            let record_json = serde_json::to_string(&record)?;
-            let event = NewEvent::engine(EventPayload::MergeGateCreated(
-                MergeGateCreatedPayload {
-                    gate_id: id,
-                    source_ref,
-                    target_ref,
-                    strategy,
-                },
-            ))
-            .with_repo(service.repo_id().to_string());
-            service.store().append_gate_event(
-                event,
-                &record.gate.id,
-                &record.gate.repo_id,
-                &record_json,
-            )?;
-            Ok(record.gate)
+            let gate = create_locked(service, &source_ref, &target_ref, strategy)?;
+            preflight_locked(service, &gate.id)
         })
         .await
     }
@@ -188,9 +154,7 @@ impl RepoService {
 
     pub async fn merge_list(&self) -> Result<Vec<MergeGate>> {
         self.run_blocking(|service| {
-            let raws = service
-                .store()
-                .merge_gate_record_jsons(service.repo_id())?;
+            let raws = service.store().merge_gate_record_jsons(service.repo_id())?;
             let mut gates = Vec::with_capacity(raws.len());
             for raw in raws {
                 let record: MergeGateRecord = serde_json::from_str(&raw)?;
@@ -206,6 +170,69 @@ impl RepoService {
     pub async fn recover_merge_gates(&self) -> Result<Vec<MergeGate>> {
         self.run_locked(recover_locked).await
     }
+}
+
+fn normalize_refs(source_ref: &str, target_ref: &str) -> Result<(String, String)> {
+    let source_ref = normalize_ref(source_ref);
+    let target_ref = normalize_ref(target_ref);
+    if source_ref.trim().is_empty()
+        || target_ref.trim().is_empty()
+        || source_ref == "refs/heads/"
+        || target_ref == "refs/heads/"
+    {
+        return Err(BasakaError::Internal(
+            "source_ref and target_ref must be non-empty ref names".into(),
+        ));
+    }
+    Ok((source_ref, target_ref))
+}
+
+fn create_locked(
+    service: &RepoService,
+    source_ref: &str,
+    target_ref: &str,
+    strategy: MergeStrategy,
+) -> Result<MergeGate> {
+    let (source_ref, target_ref) = normalize_refs(source_ref, target_ref)?;
+    let now = utc_now();
+    let id = format!("mg_{}", Uuid::new_v4().simple());
+    let gate = MergeGate {
+        id: id.clone(),
+        repo_id: service.repo_id().to_string(),
+        source_ref: source_ref.clone(),
+        target_ref: target_ref.clone(),
+        source_oid: None,
+        target_oid: None,
+        merge_base: None,
+        strategy,
+        snapshot: None,
+        state: MergeGateState::Draft,
+        created_at: now,
+        updated_at: now,
+        approved_by: None,
+        result_oid: None,
+        failure: None,
+    };
+    let record = MergeGateRecord {
+        gate,
+        intent: None,
+        notes: Vec::new(),
+    };
+    let record_json = serde_json::to_string(&record)?;
+    let event = NewEvent::engine(EventPayload::MergeGateCreated(MergeGateCreatedPayload {
+        gate_id: id,
+        source_ref,
+        target_ref,
+        strategy,
+    }))
+    .with_repo(service.repo_id().to_string());
+    service.store().append_gate_event(
+        event,
+        &record.gate.id,
+        &record.gate.repo_id,
+        &record_json,
+    )?;
+    Ok(record.gate)
 }
 
 fn preflight_locked(service: &RepoService, gate_id: &str) -> Result<MergeGate> {
@@ -532,9 +559,7 @@ fn execute_validated(
                 }
                 WorktreeAction::Squash { message, date } => {
                     match basaka_git::git_merge_squash(&wt.path, &source_oid, date) {
-                        Ok(out) if out.code == 0 => {
-                            basaka_git::git_commit(&wt.path, message, date)
-                        }
+                        Ok(out) if out.code == 0 => basaka_git::git_commit(&wt.path, message, date),
                         other => other,
                     }
                 }
@@ -622,12 +647,8 @@ fn execute_validated(
         }
         None => {
             if strategy == MergeStrategy::FastForward && merge_base != target_oid {
-                let intent = fast_forward_intent(
-                    target_ref,
-                    target_oid.clone(),
-                    source_oid.clone(),
-                    None,
-                );
+                let intent =
+                    fast_forward_intent(target_ref, target_oid.clone(), source_oid.clone(), None);
                 return fail_fast_forward(service, record, intent, &target_oid, &source_oid);
             }
             let (intent, expected) = match strategy {
@@ -688,13 +709,20 @@ fn execute_validated(
                 }),
             )?;
 
-            let out = match basaka_git::update_ref_cas(&workdir, &target_ref, &expected, &target_oid)
-            {
-                Ok(out) => out,
-                Err(err) => {
-                    return finish_failure(service, record, err.code(), err.to_string(), None, false);
-                }
-            };
+            let out =
+                match basaka_git::update_ref_cas(&workdir, &target_ref, &expected, &target_oid) {
+                    Ok(out) => out,
+                    Err(err) => {
+                        return finish_failure(
+                            service,
+                            record,
+                            err.code(),
+                            err.to_string(),
+                            None,
+                            false,
+                        );
+                    }
+                };
             if out.code == 0 {
                 let current = basaka_git::current_ref_oid(&workdir, &target_ref)?;
                 if current.as_deref() != Some(expected.as_str()) {
@@ -704,14 +732,7 @@ fn execute_validated(
                         current.as_deref().unwrap_or("<missing>"),
                         expected
                     );
-                    return finish_failure(
-                        service,
-                        record,
-                        "COMMAND_FAILED",
-                        message,
-                        None,
-                        true,
-                    );
+                    return finish_failure(service, record, "COMMAND_FAILED", message, None, true);
                 }
                 match shape_matches_intent(&workdir, &expected, &intent) {
                     Ok(true) => {}
@@ -765,9 +786,7 @@ fn execute_validated(
 }
 
 fn recover_locked(service: &RepoService) -> Result<Vec<MergeGate>> {
-    let raws = service
-        .store()
-        .merge_gate_record_jsons(service.repo_id())?;
+    let raws = service.store().merge_gate_record_jsons(service.repo_id())?;
     let mut recovered = Vec::new();
     for raw in raws {
         let mut record: MergeGateRecord = serde_json::from_str(&raw)?;
@@ -1176,11 +1195,13 @@ fn squash_intent(
 }
 
 /// Validate an actual target commit tip against the persisted merge intent.
-fn shape_matches_intent(workdir: &std::path::Path, actual_oid: &str, intent: &MergeIntent) -> Result<bool> {
+fn shape_matches_intent(
+    workdir: &std::path::Path,
+    actual_oid: &str,
+    intent: &MergeIntent,
+) -> Result<bool> {
     match intent.strategy {
-        MergeStrategy::FastForward => {
-            Ok(intent.source_oid.as_deref() == Some(actual_oid))
-        }
+        MergeStrategy::FastForward => Ok(intent.source_oid.as_deref() == Some(actual_oid)),
         MergeStrategy::MergeCommit | MergeStrategy::Squash => {
             let Some(tree_oid) = intent.tree_oid.as_deref() else {
                 return Ok(false);
@@ -1323,7 +1344,10 @@ mod tests {
         target: &str,
         strategy: MergeStrategy,
     ) -> MergeGate {
-        let gate = service.merge_create(source, target, strategy).await.unwrap();
+        let gate = service
+            .merge_create(source, target, strategy)
+            .await
+            .unwrap();
         let gate = service.merge_preflight(&gate.id).await.unwrap();
         assert_eq!(gate.state, MergeGateState::Ready);
         let gate = service.merge_approve(&gate.id, "human").await.unwrap();
@@ -1338,12 +1362,10 @@ mod tests {
         record.gate.updated_at = utc_now();
         record.intent = Some(intent.clone());
         let json = serde_json::to_string(&record).unwrap();
-        let event = NewEvent::engine(EventPayload::MergeGateMerging(
-            MergeGateMergingPayload {
-                gate_id: gate.id.clone(),
-                intent,
-            },
-        ))
+        let event = NewEvent::engine(EventPayload::MergeGateMerging(MergeGateMergingPayload {
+            gate_id: gate.id.clone(),
+            intent,
+        }))
         .with_repo(service.repo_id().to_string());
         service
             .store()
@@ -1481,8 +1503,12 @@ mod tests {
         let (repo, target_old, feat_oid, _init) = path_b_repo();
         let service = RepoService::open(repo.path()).await.unwrap();
         let gate = approved_gate(&service, "feat", "target", MergeStrategy::FastForward).await;
-        let intent =
-            fast_forward_intent("refs/heads/target".into(), target_old.clone(), feat_oid, None);
+        let intent = fast_forward_intent(
+            "refs/heads/target".into(),
+            target_old.clone(),
+            feat_oid,
+            None,
+        );
         write_merging_record(&service, &gate, intent);
         let before = service.store().latest_seq().unwrap();
         drop(service);
@@ -1492,7 +1518,11 @@ mod tests {
         assert_eq!(stored.state, MergeGateState::Failed);
         let failure = stored.failure.expect("failure");
         assert_eq!(failure.error_code, "COMMAND_FAILED");
-        assert!(failure.message.contains("interrupted"), "{}", failure.message);
+        assert!(
+            failure.message.contains("interrupted"),
+            "{}",
+            failure.message
+        );
 
         let events = service
             .store()
@@ -1513,8 +1543,12 @@ mod tests {
         let (repo, target_old, feat_oid, init) = path_b_repo();
         let service = RepoService::open(repo.path()).await.unwrap();
         let gate = approved_gate(&service, "feat", "target", MergeStrategy::FastForward).await;
-        let intent =
-            fast_forward_intent("refs/heads/target".into(), target_old.clone(), feat_oid, None);
+        let intent = fast_forward_intent(
+            "refs/heads/target".into(),
+            target_old.clone(),
+            feat_oid,
+            None,
+        );
         write_merging_record(&service, &gate, intent);
         repo.git(&["update-ref", "refs/heads/target", &init]);
         let before = service.store().latest_seq().unwrap();
@@ -1585,7 +1619,11 @@ mod tests {
         let stored = service.merge_get(&gate.id).await.unwrap().unwrap();
         assert_eq!(stored.state, MergeGateState::Failed);
         let failure = stored.failure.expect("failure");
-        assert!(failure.message.contains("MERGE_HEAD"), "{}", failure.message);
+        assert!(
+            failure.message.contains("MERGE_HEAD"),
+            "{}",
+            failure.message
+        );
         assert!(
             failure.message.contains("not auto-aborted"),
             "{}",

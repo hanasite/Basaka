@@ -32,12 +32,47 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::service::RepoService;
+use crate::watcher::RepoWatcher;
 
 pub const DEFAULT_EVENT_LIMIT: usize = 100;
 pub const MAX_EVENT_LIMIT: usize = 1000;
 
+/// An open repository together with its background monitoring tasks.
+///
+/// Dropping this value stops both the file watcher and the periodic
+/// reconciliation loop, which is how `repo.open` replaces the previous
+/// repository and how server shutdown cleans up.
+struct OpenRepo {
+    service: RepoService,
+    // Dropping the watcher aborts its debounce task and removes OS watches.
+    _watcher: Option<RepoWatcher>,
+    reconcile: Option<JoinHandle<()>>,
+}
+
+impl OpenRepo {
+    /// Start file watching (best-effort) and periodic reconciliation for a
+    /// freshly opened service.
+    fn start(service: RepoService) -> Self {
+        let watcher = crate::watcher::start_watcher(&service).ok();
+        let reconcile = Some(service.spawn_default_reconciliation());
+        OpenRepo {
+            service,
+            _watcher: watcher,
+            reconcile,
+        }
+    }
+}
+
+impl Drop for OpenRepo {
+    fn drop(&mut self) {
+        if let Some(handle) = self.reconcile.take() {
+            handle.abort();
+        }
+    }
+}
+
 struct AppState {
-    service: RwLock<Option<RepoService>>,
+    service: RwLock<Option<OpenRepo>>,
     token: String,
     port: u16,
 }
@@ -87,7 +122,7 @@ pub async fn start_server(
         .map_err(BasakaError::Io)?;
     let addr = listener.local_addr().map_err(BasakaError::Io)?;
     let state = Arc::new(AppState {
-        service: RwLock::new(initial),
+        service: RwLock::new(initial.map(OpenRepo::start)),
         token,
         port: addr.port(),
     });
@@ -263,7 +298,9 @@ fn rpc_error(status: StatusCode, code: &str, message: &str) -> Response {
 
 fn authorize(state: &AppState, headers: &HeaderMap) -> std::result::Result<(), Response> {
     if !host_allowed(headers, state.port) {
-        return Err(forbidden("Host header is not a loopback address for this server"));
+        return Err(forbidden(
+            "Host header is not a loopback address for this server",
+        ));
     }
     if !origin_allowed(headers, state.port) {
         return Err(forbidden("Origin header is not allowed"));
@@ -318,14 +355,39 @@ fn to_value<T: serde::Serialize>(value: &T) -> std::result::Result<Value, RpcCal
     serde_json::to_value(value).map_err(|err| RpcCallError::basaka(err.into()))
 }
 
-async fn require_service(
-    state: &Arc<AppState>,
-) -> std::result::Result<RepoService, RpcCallError> {
+#[derive(Deserialize)]
+struct RepoParams<T> {
+    #[serde(default)]
+    repo_id: Option<String>,
+    #[serde(flatten)]
+    params: T,
+}
+
+fn check_repo_id(
+    service: &RepoService,
+    repo_id: Option<&str>,
+) -> std::result::Result<(), RpcCallError> {
+    if let Some(id) = repo_id {
+        if id != service.repo_id() {
+            return Err(RpcCallError::bad(
+                "INVALID_PARAMS",
+                format!(
+                    "repo_id {id} does not match the open repository {}",
+                    service.repo_id()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn require_service(state: &Arc<AppState>) -> std::result::Result<RepoService, RpcCallError> {
     state
         .service
         .read()
         .await
-        .clone()
+        .as_ref()
+        .map(|open| open.service.clone())
         .ok_or_else(|| RpcCallError::bad("NO_REPOSITORY", "no repository open; call repo.open"))
 }
 
@@ -348,7 +410,10 @@ async fn rpc_handler(
         }
     };
     match dispatch(&state, &request.method, request.params).await {
-        Ok(result) => (StatusCode::OK, Json(json!({ "ok": true, "result": result })))
+        Ok(result) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "result": result })),
+        )
             .into_response(),
         Err(err) => rpc_error(err.status, &err.code, &err.message),
     }
@@ -367,8 +432,13 @@ async fn dispatch(
             }
             let params = parse_params::<Params>(params)?;
             // Reuse the active service when the same repository is opened
-            // again so we do not create a second store connection/watcher.
-            let active = state.service.read().await.clone();
+            // again so we do not restart its watcher/reconciliation tasks.
+            let active = state
+                .service
+                .read()
+                .await
+                .as_ref()
+                .map(|open| open.service.clone());
             if let Some(service) = active {
                 let probe_path = params.path.clone();
                 let probe = tokio::task::spawn_blocking(move || basaka_git::open(&probe_path))
@@ -383,7 +453,7 @@ async fn dispatch(
                     return Ok(json!({
                         "repo_id": service.repo_id(),
                         "repository": service.repo_info(),
-                        "latest_seq": service.store().latest_seq().map_err(|e| RpcCallError::basaka(e))?,
+                        "latest_seq": service.store().latest_seq().map_err(RpcCallError::basaka)?,
                     }));
                 }
             }
@@ -393,22 +463,23 @@ async fn dispatch(
             let result = json!({
                 "repo_id": service.repo_id(),
                 "repository": service.repo_info(),
-                "latest_seq": service.store().latest_seq().map_err(|e| RpcCallError::basaka(e))?,
+                "latest_seq": service.store().latest_seq().map_err(RpcCallError::basaka)?,
             });
-            *state.service.write().await = Some(service);
+            // Start monitoring for the new repository, then swap it in;
+            // dropping the previous OpenRepo aborts its watcher/reconcile tasks.
+            let open = OpenRepo::start(service);
+            *state.service.write().await = Some(open);
             Ok(result)
         }
         "repo.scan" => {
-            parse_params::<EmptyParams>(params)?;
+            let params = parse_params::<RepoParams<EmptyParams>>(params)?;
             let service = require_service(state).await?;
+            check_repo_id(&service, params.repo_id.as_deref())?;
             let report = service
                 .scan_now(ScanTrigger::Manual)
                 .await
                 .map_err(RpcCallError::basaka)?;
-            let latest_seq = service
-                .store()
-                .latest_seq()
-                .map_err(RpcCallError::basaka)?;
+            let latest_seq = service.store().latest_seq().map_err(RpcCallError::basaka)?;
             Ok(json!({
                 "trigger": report.trigger,
                 "changed_count": report.changed_count,
@@ -420,29 +491,36 @@ async fn dispatch(
             #[derive(Deserialize)]
             struct Params {
                 #[serde(default)]
-                tips: Option<Vec<String>>,
+                tip: Option<String>,
+                #[serde(default)]
+                before_oid: Option<String>,
                 #[serde(default = "default_graph_limit")]
                 limit: usize,
-                #[serde(default)]
-                skip: usize,
             }
-            let params = parse_params::<Params>(params)?;
+            let params = parse_params::<RepoParams<Params>>(params)?;
             let service = require_service(state).await?;
-            let commits = service
-                .graph_page(params.tips.as_deref(), params.limit, params.skip)
+            check_repo_id(&service, params.repo_id.as_deref())?;
+            let page = service
+                .graph_page_cursor(
+                    params.params.tip.as_deref(),
+                    params.params.before_oid.as_deref(),
+                    params.params.limit,
+                )
                 .await
                 .map_err(RpcCallError::basaka)?;
-            to_value(&commits)
+            to_value(&page)
         }
         "refs.list" => {
-            parse_params::<EmptyParams>(params)?;
+            let params = parse_params::<RepoParams<EmptyParams>>(params)?;
             let service = require_service(state).await?;
+            check_repo_id(&service, params.repo_id.as_deref())?;
             let refs = service.refs_list().await.map_err(RpcCallError::basaka)?;
             to_value(&refs)
         }
         "worktree.list" => {
-            parse_params::<EmptyParams>(params)?;
+            let params = parse_params::<RepoParams<EmptyParams>>(params)?;
             let service = require_service(state).await?;
+            check_repo_id(&service, params.repo_id.as_deref())?;
             let worktrees = service
                 .worktree_list()
                 .await
@@ -458,17 +536,19 @@ async fn dispatch(
                 #[serde(default)]
                 start_ref: Option<String>,
             }
-            let params = parse_params::<Params>(params)?;
+            let params = parse_params::<RepoParams<Params>>(params)?;
+            let service = require_service(state).await?;
+            check_repo_id(&service, params.repo_id.as_deref())?;
             let branch = params
+                .params
                 .branch
                 .ok_or_else(|| RpcCallError::bad("INVALID_PARAMS", "branch is required"))?;
-            let service = require_service(state).await?;
             let created = service
                 .worktree_create(
-                    Path::new(&params.path),
+                    Path::new(&params.params.path),
                     WorktreeCreateSpec {
                         branch,
-                        start_ref: params.start_ref,
+                        start_ref: params.params.start_ref,
                     },
                 )
                 .await
@@ -478,33 +558,62 @@ async fn dispatch(
         "worktree.remove" => {
             #[derive(Deserialize)]
             struct Params {
-                path: String,
+                worktree_id: String,
                 #[serde(default)]
                 force: bool,
             }
-            let params = parse_params::<Params>(params)?;
+            let params = parse_params::<RepoParams<Params>>(params)?;
             let service = require_service(state).await?;
+            check_repo_id(&service, params.repo_id.as_deref())?;
+            let worktrees = service
+                .worktree_list()
+                .await
+                .map_err(RpcCallError::basaka)?;
+            let worktree = worktrees
+                .iter()
+                .find(|wt| wt.id == params.params.worktree_id)
+                .ok_or_else(|| {
+                    RpcCallError::bad(
+                        "INVALID_PARAMS",
+                        format!("unknown worktree_id: {}", params.params.worktree_id),
+                    )
+                })?;
             service
-                .worktree_remove(Path::new(&params.path), params.force)
+                .worktree_remove(&worktree.path, params.params.force)
                 .await
                 .map_err(RpcCallError::basaka)?;
             Ok(json!({ "removed": true }))
         }
         "status.get" => {
-            parse_params::<EmptyParams>(params)?;
+            #[derive(Deserialize)]
+            struct Params {
+                worktree_id: String,
+            }
+            let params = parse_params::<RepoParams<Params>>(params)?;
             let service = require_service(state).await?;
-            let status = service.status_get().await.map_err(RpcCallError::basaka)?;
-            to_value(&status)
+            check_repo_id(&service, params.repo_id.as_deref())?;
+            let worktree = service
+                .status_get_worktree(&params.params.worktree_id)
+                .await
+                .map_err(RpcCallError::basaka)?
+                .ok_or_else(|| {
+                    RpcCallError::bad(
+                        "INVALID_PARAMS",
+                        format!("unknown worktree_id: {}", params.params.worktree_id),
+                    )
+                })?;
+            to_value(&worktree)
         }
         "diff.commit" => {
             #[derive(Deserialize)]
             struct Params {
                 oid: String,
             }
-            let params = parse_params::<Params>(params)?;
+            let params = parse_params::<RepoParams<Params>>(params)?;
             let service = require_service(state).await?;
+            check_repo_id(&service, params.repo_id.as_deref())?;
             let diff = service
-                .diff_commit(&params.oid)
+                .diff_commit(&params.params.oid)
                 .await
                 .map_err(RpcCallError::basaka)?;
             to_value(&diff)
@@ -512,15 +621,14 @@ async fn dispatch(
         "diff.worktree" => {
             #[derive(Deserialize)]
             struct Params {
-                #[serde(default)]
-                worktree: Option<String>,
-                #[serde(default)]
-                scope: Option<DiffScope>,
+                worktree_id: String,
+                scope: DiffScope,
             }
-            let params = parse_params::<Params>(params)?;
+            let params = parse_params::<RepoParams<Params>>(params)?;
             let service = require_service(state).await?;
+            check_repo_id(&service, params.repo_id.as_deref())?;
             let diff = service
-                .diff_worktree(params.worktree.as_deref(), params.scope.unwrap_or(DiffScope::All))
+                .diff_worktree(Some(&params.params.worktree_id), params.params.scope)
                 .await
                 .map_err(RpcCallError::basaka)?;
             to_value(&diff)
@@ -528,15 +636,16 @@ async fn dispatch(
         "diff.branch" => {
             #[derive(Deserialize)]
             struct Params {
-                base: String,
                 branch: String,
                 #[serde(default)]
-                worktree: Option<String>,
+                base: Option<String>,
             }
-            let params = parse_params::<Params>(params)?;
+            let params = parse_params::<RepoParams<Params>>(params)?;
             let service = require_service(state).await?;
+            check_repo_id(&service, params.repo_id.as_deref())?;
+            let base = params.params.base.unwrap_or_else(|| "HEAD".to_string());
             let diff = service
-                .diff_branch(&params.base, &params.branch, params.worktree.as_deref())
+                .diff_branch(&base, &params.params.branch, None)
                 .await
                 .map_err(RpcCallError::basaka)?;
             to_value(&diff)
@@ -548,10 +657,15 @@ async fn dispatch(
                 target_ref: String,
                 strategy: MergeStrategy,
             }
-            let params = parse_params::<Params>(params)?;
+            let params = parse_params::<RepoParams<Params>>(params)?;
             let service = require_service(state).await?;
+            check_repo_id(&service, params.repo_id.as_deref())?;
             let gate = service
-                .merge_create(&params.source_ref, &params.target_ref, params.strategy)
+                .merge_create(
+                    &params.params.source_ref,
+                    &params.params.target_ref,
+                    params.params.strategy,
+                )
                 .await
                 .map_err(RpcCallError::basaka)?;
             to_value(&gate)
@@ -559,14 +673,42 @@ async fn dispatch(
         "merge.preflight" => {
             #[derive(Deserialize)]
             struct Params {
-                gate_id: String,
+                #[serde(default)]
+                gate_id: Option<String>,
+                #[serde(default)]
+                source_ref: Option<String>,
+                #[serde(default)]
+                target_ref: Option<String>,
+                #[serde(default)]
+                strategy: Option<MergeStrategy>,
             }
-            let params = parse_params::<Params>(params)?;
+            let params = parse_params::<RepoParams<Params>>(params)?;
             let service = require_service(state).await?;
-            let gate = service
-                .merge_preflight(&params.gate_id)
-                .await
-                .map_err(RpcCallError::basaka)?;
+            check_repo_id(&service, params.repo_id.as_deref())?;
+            let gate = match params.params.gate_id {
+                Some(gate_id) => service
+                    .merge_preflight(&gate_id)
+                    .await
+                    .map_err(RpcCallError::basaka)?,
+                None => {
+                    let source_ref = params.params.source_ref.ok_or_else(|| {
+                        RpcCallError::bad(
+                            "INVALID_PARAMS",
+                            "merge.preflight requires source_ref, target_ref and strategy (or gate_id)",
+                        )
+                    })?;
+                    let target_ref = params.params.target_ref.ok_or_else(|| {
+                        RpcCallError::bad("INVALID_PARAMS", "target_ref is required")
+                    })?;
+                    let strategy = params.params.strategy.ok_or_else(|| {
+                        RpcCallError::bad("INVALID_PARAMS", "strategy is required")
+                    })?;
+                    service
+                        .merge_preflight_new(&source_ref, &target_ref, strategy)
+                        .await
+                        .map_err(RpcCallError::basaka)?
+                }
+            };
             to_value(&gate)
         }
         "merge.approve" => {
@@ -576,10 +718,11 @@ async fn dispatch(
                 #[serde(default = "default_approved_by")]
                 approved_by: String,
             }
-            let params = parse_params::<Params>(params)?;
+            let params = parse_params::<RepoParams<Params>>(params)?;
             let service = require_service(state).await?;
+            check_repo_id(&service, params.repo_id.as_deref())?;
             let gate = service
-                .merge_approve(&params.gate_id, &params.approved_by)
+                .merge_approve(&params.params.gate_id, &params.params.approved_by)
                 .await
                 .map_err(RpcCallError::basaka)?;
             to_value(&gate)
@@ -589,10 +732,11 @@ async fn dispatch(
             struct Params {
                 gate_id: String,
             }
-            let params = parse_params::<Params>(params)?;
+            let params = parse_params::<RepoParams<Params>>(params)?;
             let service = require_service(state).await?;
+            check_repo_id(&service, params.repo_id.as_deref())?;
             let gate = service
-                .merge_execute(&params.gate_id)
+                .merge_execute(&params.params.gate_id)
                 .await
                 .map_err(RpcCallError::basaka)?;
             to_value(&gate)
@@ -602,10 +746,11 @@ async fn dispatch(
             struct Params {
                 gate_id: String,
             }
-            let params = parse_params::<Params>(params)?;
+            let params = parse_params::<RepoParams<Params>>(params)?;
             let service = require_service(state).await?;
+            check_repo_id(&service, params.repo_id.as_deref())?;
             let gate = service
-                .merge_cancel(&params.gate_id)
+                .merge_cancel(&params.params.gate_id)
                 .await
                 .map_err(RpcCallError::basaka)?;
             to_value(&gate)
@@ -617,10 +762,11 @@ async fn dispatch(
                 #[serde(default)]
                 reason: Option<String>,
             }
-            let params = parse_params::<Params>(params)?;
+            let params = parse_params::<RepoParams<Params>>(params)?;
             let service = require_service(state).await?;
+            check_repo_id(&service, params.repo_id.as_deref())?;
             let gate = service
-                .merge_reject(&params.gate_id, params.reason.as_deref())
+                .merge_reject(&params.params.gate_id, params.params.reason.as_deref())
                 .await
                 .map_err(RpcCallError::basaka)?;
             to_value(&gate)
@@ -630,17 +776,19 @@ async fn dispatch(
             struct Params {
                 gate_id: String,
             }
-            let params = parse_params::<Params>(params)?;
+            let params = parse_params::<RepoParams<Params>>(params)?;
             let service = require_service(state).await?;
+            check_repo_id(&service, params.repo_id.as_deref())?;
             let gate = service
-                .merge_get(&params.gate_id)
+                .merge_get(&params.params.gate_id)
                 .await
                 .map_err(RpcCallError::basaka)?;
             to_value(&gate)
         }
         "merge.list" => {
-            parse_params::<EmptyParams>(params)?;
+            let params = parse_params::<RepoParams<EmptyParams>>(params)?;
             let service = require_service(state).await?;
+            check_repo_id(&service, params.repo_id.as_deref())?;
             let gates = service.merge_list().await.map_err(RpcCallError::basaka)?;
             to_value(&gates)
         }
@@ -652,13 +800,15 @@ async fn dispatch(
                 #[serde(default)]
                 limit: Option<usize>,
             }
-            let params = parse_params::<Params>(params)?;
-            let since_seq = params.since_seq.unwrap_or(0);
+            let params = parse_params::<RepoParams<Params>>(params)?;
+            let since_seq = params.params.since_seq.unwrap_or(0);
             let limit = params
+                .params
                 .limit
                 .unwrap_or(DEFAULT_EVENT_LIMIT)
                 .min(MAX_EVENT_LIMIT);
             let service = require_service(state).await?;
+            check_repo_id(&service, params.repo_id.as_deref())?;
             let events = service
                 .run_blocking(move |service| service.store().events_since(since_seq, limit))
                 .await

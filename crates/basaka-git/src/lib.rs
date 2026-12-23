@@ -16,7 +16,10 @@ pub mod status;
 pub mod worktree_list;
 
 pub use cmd::{CmdOutput, GitCmd};
-pub use diff::{diff_branch, diff_worktree, DiffLine, DiffLineKind, DiffScope, FileDiff, Hunk};
+pub use diff::{
+    diff_branch, diff_worktree, DiffLine, DiffLineKind, DiffScope, FileDiff, Hunk,
+    UNTRACKED_MAX_BYTES,
+};
 pub use hash::{fnv1a_64, repo_id_for, worktree_id_for};
 pub use merge::{preflight, snapshot_digest};
 pub use merge_exec::{
