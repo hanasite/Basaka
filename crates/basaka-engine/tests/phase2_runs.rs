@@ -1422,6 +1422,53 @@ fn prepare_shared_dir(shared: &Path) {
 }
 
 #[tokio::test]
+async fn user_config_dir_drives_provider_env_without_adapter_settings_override() {
+    let h = harness(
+        "user-config-dir",
+        &[("FAKE_AGENT_MODE", "interactive")],
+        |config, repo_root| {
+            let user_dir = repo_root.parent().unwrap().join("custom-user-claude");
+            std::fs::create_dir_all(&user_dir).unwrap();
+            std::fs::write(
+                user_dir.join("settings.json"),
+                serde_json::to_vec_pretty(&serde_json::json!({
+                    "env": {"ANTHROPIC_AUTH_TOKEN": "user-config-dir-token"}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            config.adapter = Arc::new(ClaudeAdapter::new().with_program(FIXTURE_AGENT));
+            config.user_config_dir = Some(user_dir);
+            config.transcript_poll_interval = None;
+            config.stop_grace = Duration::from_millis(300);
+        },
+    );
+    let manager = &h.manager;
+    let conversation = manager
+        .create_conversation(ConversationKind::Top, None, None, None)
+        .unwrap();
+    let run = manager.start_run(&conversation.id).await.unwrap();
+    let env = read_env_file(&h.env_dir).await;
+    assert_eq!(
+        env.get("ANTHROPIC_AUTH_TOKEN").map(String::as_str),
+        Some("user-config-dir-token")
+    );
+    let isolated_settings = h
+        .home
+        .join("conversations")
+        .join(&conversation.id)
+        .join("claude")
+        .join("settings.json");
+    let settings: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(isolated_settings).unwrap()).unwrap();
+    assert_eq!(
+        settings["env"]["ANTHROPIC_AUTH_TOKEN"],
+        "user-config-dir-token"
+    );
+    manager.stop_run(&run.id).await.unwrap();
+}
+
+#[tokio::test]
 async fn shared_isolation_config_flag_never_writes_user_config_dir() {
     let h = harness(
         "shared-config",

@@ -219,6 +219,7 @@ mod tests {
             hook,
             isolation: basaka_core::agent::IsolationMode::Isolated,
             hook_settings_dir: None,
+            user_config_dir: None,
         }
     }
 
@@ -604,6 +605,33 @@ mod tests {
             settings["env"]["ANTHROPIC_BASE_URL"],
             "http://127.0.0.1:15721"
         );
+    }
+
+    #[test]
+    fn build_launch_reads_provider_env_from_context_user_config_dir() {
+        let temp = TempDir::new("ctx-user-config");
+        let user_dir = temp.path().join("user-claude");
+        fs::create_dir_all(&user_dir).unwrap();
+        fs::write(
+            user_dir.join(SETTINGS_FILE),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "env": {"ANTHROPIC_AUTH_TOKEN": "context-dir-token"}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let adapter = ClaudeAdapter::new();
+        let mut ctx = context(temp.path(), None, None, None);
+        ctx.user_config_dir = Some(user_dir);
+        let plan = adapter.build_launch(&profile(), &ctx).unwrap();
+        assert_eq!(
+            plan.env.get("ANTHROPIC_AUTH_TOKEN").map(String::as_str),
+            Some("context-dir-token")
+        );
+        let settings: Value =
+            serde_json::from_str(&fs::read_to_string(ctx.config_dir.join(SETTINGS_FILE)).unwrap())
+                .unwrap();
+        assert_eq!(settings["env"]["ANTHROPIC_AUTH_TOKEN"], "context-dir-token");
     }
 
     fn snapshot_tree(root: &Path) -> BTreeMap<String, Vec<u8>> {

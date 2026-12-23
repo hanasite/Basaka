@@ -148,6 +148,11 @@ pub struct LaunchContext {
     /// be written (shared mode). Defaults to `config_dir` in isolated mode.
     #[serde(default)]
     pub hook_settings_dir: Option<PathBuf>,
+    /// Explicit override for the user's Claude config dir
+    /// (`RunManagerConfig.user_config_dir`). When set, provider `env` is read
+    /// from `<user_config_dir>/settings.json`.
+    #[serde(default)]
+    pub user_config_dir: Option<PathBuf>,
 }
 
 /// Contract implemented by each agent provider (v0.1: Claude Code).
@@ -251,6 +256,7 @@ mod tests {
             hook,
             isolation: IsolationMode::Isolated,
             hook_settings_dir: None,
+            user_config_dir: None,
         }
     }
 
@@ -394,6 +400,7 @@ mod tests {
             hook: Some(wiring),
             isolation: IsolationMode::Isolated,
             hook_settings_dir: None,
+            user_config_dir: None,
         };
         assert!(!format!("{ctx:?}").contains("hook-secret"));
     }
@@ -411,6 +418,7 @@ mod tests {
         assert_eq!(ctx.new_session_id, None);
         assert_eq!(ctx.isolation, IsolationMode::Isolated);
         assert_eq!(ctx.hook_settings_dir, None);
+        assert_eq!(ctx.user_config_dir, None);
     }
 
     #[test]

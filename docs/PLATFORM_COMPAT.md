@@ -34,7 +34,7 @@
   - Unix：子进程放入独立进程组（`setsid`/`setpgid`），kill 用 `-pgid`；处理 SIGTERM→等待→SIGKILL [待实测]；
   - `run.stop` 先向 PTY 写 `\x03`，等待 `stop_grace`（默认 1.5 s）后杀进程树。真实 Claude Code 2.1.357 交互空闲时单次 Ctrl-C 不退出，因此超时后 kill 路径是主退出手段。
 - Ctrl-C/关闭终端：向 PTY master 写 `\x03` 或发送信号，按 agent 行为处理 [已实测 Claude Code 2.1.357：空闲双击退出、运行中单击仅中断 turn]。
-- Hook 命令：Windows 上路径分隔符规范化为 `/`，命令中不含双引号；实测 Claude Code 在 Git Bash/MSYS 环境下会用 POSIX shell 执行 hook，正斜杠路径同时兼容 PowerShell 与 POSIX shell。含空格路径的引号规则仍 [待实测]。
+- Hook 命令：Windows 上路径分隔符规范化为 `/`，命令中不含双引号；实测 Claude Code 在 Git Bash/MSYS 环境下会用 POSIX shell 执行 hook，正斜杠路径同时兼容 PowerShell 与 POSIX shell。含空格路径使用普通单引号包裹，路径自身含单引号时的转义仍 [待实测]。
 - 孤儿清理：引擎重启时检测旧 run 的 pid 是否存活（同名进程 PID 复用防护：记录启动时间/进程创建时间 [待实测]）；不自动杀未知进程，只标 run 为 orphan 并提示。
 - 引擎生命周期独立于 UI：Desktop 关闭后 engine 与 agent 继续；提供 `basaka stop` / 托盘退出才会停 [v0.1 可用简易方式：engine 进程常驻直到用户显式退出或没有客户端且无活跃 run 时退出 [待确认]]。
 

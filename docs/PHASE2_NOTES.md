@@ -107,8 +107,8 @@
 - Windows 进程树终止未使用 Job Object（`taskkill /T /F` + 直接 kill 兜底）；
   root 已退出后 `taskkill` 无法遍历其子进程的窗口是否由 ConPTY/portable-pty
   清理兜底，需要 Job Object 加强保证。
-- hook 命令路径含空格时的跨 shell 引号规则（PowerShell `& '...'` / POSIX 单引号）
-  未用真实 Claude Code 实测。
+- hook 命令路径含空格时使用普通单引号（`'C:/.../basaka-hook.exe' hook-forward`，
+  PowerShell 与 POSIX shell 通用）；路径自身含单引号时的跨 shell 转义未实测。
 - `CLAUDE_PROJECT_DIR` 在子目录启动时的取值；hook 的 JSON stdout 决策协议；
   `async`/`timeout`/`shell` 字段。
 - `--settings` 与用户级 `CLAUDE_CONFIG_DIR/settings.json` 的精确冲突优先级、

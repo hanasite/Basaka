@@ -299,6 +299,11 @@ pub(crate) fn build_claude_launch(
     }
     let settings_path = user_settings_path_override
         .map(Path::to_path_buf)
+        .or_else(|| {
+            ctx.user_config_dir
+                .as_ref()
+                .map(|dir| dir.join(SETTINGS_FILE))
+        })
         .or_else(default_user_settings_path);
     let provider_env = match &settings_path {
         Some(path) => read_provider_env(path)?,

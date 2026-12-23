@@ -67,8 +67,9 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// normalized to forward slashes so the command also works when Claude Code
 /// runs hooks through a POSIX shell (Git Bash/MSYS), which treats backslashes
 /// as escape characters.
-/// [pending verification] paths containing spaces use PowerShell `& '...'`
-/// quoting on Windows and POSIX single quotes elsewhere.
+/// [pending verification] paths containing spaces use plain single quotes on
+/// Windows and POSIX single quotes elsewhere; paths containing single quotes
+/// are escaped for PowerShell and remain unverified under POSIX shells.
 pub fn hook_command_for(program: &Path) -> Result<String> {
     let raw_owned = program.to_string_lossy().into_owned();
     #[cfg(windows)]
@@ -79,7 +80,7 @@ pub fn hook_command_for(program: &Path) -> Result<String> {
     let command = if raw.contains(char::is_whitespace) {
         #[cfg(windows)]
         {
-            format!("& '{}' {HOOK_SHIM_SUBCOMMAND}", raw.replace('\'', "''"))
+            format!("'{}' {HOOK_SHIM_SUBCOMMAND}", raw.replace('\'', "''"))
         }
         #[cfg(not(windows))]
         {
@@ -382,7 +383,8 @@ mod tests {
         let command = hook_command_for(Path::new(r"C:\tools\basaka-hook.exe")).unwrap();
         assert_eq!(command, "C:/tools/basaka-hook.exe hook-forward");
         let spaced = hook_command_for(Path::new(r"C:\my tools\basaka-hook.exe")).unwrap();
-        assert!(spaced.contains("C:/my tools/basaka-hook.exe"));
+        assert_eq!(spaced, "'C:/my tools/basaka-hook.exe' hook-forward");
+        assert!(!spaced.starts_with('&'));
         assert!(!spaced.contains('\\'));
     }
 

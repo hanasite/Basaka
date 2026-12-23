@@ -819,6 +819,7 @@ impl RunManager {
             hook: hook_wiring.clone(),
             isolation,
             hook_settings_dir: hook_settings_dir.clone(),
+            user_config_dir: self.inner.config.user_config_dir.clone(),
         };
         let plan = self
             .inner

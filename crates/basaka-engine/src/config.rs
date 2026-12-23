@@ -119,12 +119,11 @@ pub fn isolation_from_env() -> IsolationMode {
 }
 
 fn validate_conversation_id(conversation_id: &str) -> Result<()> {
-    if conversation_id.is_empty()
-        || conversation_id.contains('/')
-        || conversation_id.contains('\\')
-        || conversation_id.contains("..")
-        || conversation_id.contains('\0')
-    {
+    let valid = !conversation_id.is_empty()
+        && conversation_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    if !valid {
         return Err(BasakaError::Internal(format!(
             "invalid conversation id for config directory: {conversation_id:?}"
         )));
@@ -211,6 +210,11 @@ mod tests {
         assert!(config_dir_in(home, "../escape").is_err());
         assert!(config_dir_in(home, "a/b").is_err());
         assert!(config_dir_in(home, "a\\b").is_err());
+        assert!(config_dir_in(home, "C:tmp").is_err());
+        assert!(config_dir_in(home, "a:b").is_err());
+        assert!(config_dir_in(home, ".").is_err());
+        assert!(config_dir_in(home, "conv space").is_err());
+        assert!(config_dir_in(home, "Conv-123_ok").is_ok());
     }
 
     #[test]
