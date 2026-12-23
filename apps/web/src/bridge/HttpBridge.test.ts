@@ -181,6 +181,22 @@ describe('HttpBridge.rpc', () => {
     expect((error as RpcError).message).toBe('key must not be empty');
   });
 
+  it('maps the engine nested error envelope {ok:false,error:{code,message}}', async () => {
+    const fetchImpl = vi.fn(async () =>
+      jsonResponse(
+        { ok: false, error: { code: 'MERGE_CONFLICT', message: 'merge conflict' } },
+        200,
+      ),
+    );
+    const bridge = makeBridge(fetchImpl as unknown as typeof fetch);
+
+    const error = await bridge.rpc('merge.execute', { gate_id: 'mg_1' }).catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(RpcError);
+    expect((error as RpcError).code).toBe('MERGE_CONFLICT');
+    expect((error as RpcError).message).toBe('merge conflict');
+  });
+
   it('falls back to HTTP status when the body is not an RPC error envelope', async () => {
     const fetchImpl = vi.fn(async () => fakeResponse(502, 'bad gateway'));
     const bridge = makeBridge(fetchImpl as unknown as typeof fetch);

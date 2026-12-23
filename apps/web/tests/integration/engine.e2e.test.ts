@@ -1,28 +1,12 @@
 // Phase 3 real-engine integration test: spawns target/debug/basaka-engine and
 // drives it through HttpBridge + the engine RPC wrappers (scenarios A-D).
 
-import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
-import { tmpdir } from 'node:os';
+import { rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { HttpBridge } from '../../src/bridge/HttpBridge';
-import type {
-  ConnectionState,
-  EngineConnection,
-  PlatformBridge,
-  RunOutputChunk,
-  StreamHandlers,
-} from '../../src/bridge/types';
+import type { EngineConnection, PlatformBridge } from '../../src/bridge/types';
 import { computeLayout } from '../../src/canvas/layout';
 import {
   createConversation,
@@ -34,200 +18,29 @@ import {
   startRun,
   stopRun,
 } from '../../src/engine/rpc';
-import type {
-  AttachResult,
-  EventEnvelope,
-  WorktreeInfo,
-} from '../../src/engine/types';
-
-const testDir = path.dirname(fileURLToPath(import.meta.url));
-const repoRoot = path.resolve(testDir, '../../../..');
-const binExt = process.platform === 'win32' ? '.exe' : '';
-const engineBin = path.join(repoRoot, 'target', 'debug', `basaka-engine${binExt}`);
-const fixtureAgentBin = path.join(
-  repoRoot,
-  'target',
-  'debug',
-  `basaka-fixture-agent${binExt}`,
-);
-
-interface Collected {
-  states: ConnectionState[];
-  hellos: number[];
-  events: EventEnvelope[];
-  snapshots: AttachResult[];
-  outputs: RunOutputChunk[];
-  resyncs: Array<{ latestSeq: number; reason: string }>;
-  runResyncs: string[];
-  errors: Array<{ op: string; code: string; message: string }>;
-}
-
-function createCollector(): Collected {
-  return {
-    states: [],
-    hellos: [],
-    events: [],
-    snapshots: [],
-    outputs: [],
-    resyncs: [],
-    runResyncs: [],
-    errors: [],
-  };
-}
-
-function handlersFor(collected: Collected): StreamHandlers {
-  return {
-    onHello: (latestSeq) => collected.hellos.push(latestSeq),
-    onEvent: (event) => collected.events.push(event),
-    onRunSnapshot: (snapshot) => collected.snapshots.push(snapshot),
-    onRunOutput: (chunk) => collected.outputs.push(chunk),
-    onResyncRequired: (latestSeq, reason) => collected.resyncs.push({ latestSeq, reason }),
-    onRunResyncRequired: (runId) => collected.runResyncs.push(runId),
-    onConnectionState: (state) => collected.states.push(state),
-    onProtocolError: (op, code, message) => collected.errors.push({ op, code, message }),
-  };
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-async function waitFor<T>(
-  label: string,
-  timeoutMs: number,
-  probe: () => T | undefined | null | false | Promise<T | undefined | null | false>,
-  intervalMs = 50,
-): Promise<T> {
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    const value = await probe();
-    if (value) {
-      return value;
-    }
-    if (Date.now() > deadline) {
-      throw new Error(`timed out after ${timeoutMs}ms waiting for ${label}`);
-    }
-    await sleep(intervalMs);
-  }
-}
-
-const gitEnv = {
-  ...process.env,
-  GIT_TERMINAL_PROMPT: '0',
-  LC_ALL: 'C',
-  LANG: 'C',
-};
-
-function git(cwd: string, args: string[]): string {
-  return execFileSync('git', args, {
-    cwd,
-    env: gitEnv,
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe'],
-  }).trim();
-}
-
-function commitFile(cwd: string, file: string, content: string, message: string): string {
-  writeFileSync(path.join(cwd, file), content);
-  git(cwd, ['add', '-A']);
-  git(cwd, ['commit', '-q', '-m', message]);
-  return git(cwd, ['rev-parse', 'HEAD']);
-}
-
-function maxSeq(events: EventEnvelope[]): number {
-  let max = 0;
-  for (const event of events) {
-    if (event.seq > max) {
-      max = event.seq;
-    }
-  }
-  return max;
-}
-
-function containsAscii(bytes: Uint8Array, needle: string): boolean {
-  const target = Array.from(needle, (char) => char.charCodeAt(0));
-  outer: for (let i = 0; i + target.length <= bytes.length; i += 1) {
-    for (let j = 0; j < target.length; j += 1) {
-      if (bytes[i + j] !== target[j]) {
-        continue outer;
-      }
-    }
-    return true;
-  }
-  return false;
-}
-
-function concatBytes(chunks: RunOutputChunk[]): Uint8Array {
-  let total = 0;
-  for (const chunk of chunks) {
-    total += chunk.data.length;
-  }
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    out.set(chunk.data, offset);
-    offset += chunk.data.length;
-  }
-  return out;
-}
-
-function killTree(child: ChildProcess): void {
-  if (!child.pid) {
-    return;
-  }
-  if (process.platform === 'win32') {
-    try {
-      execFileSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
-        stdio: 'ignore',
-      });
-    } catch {
-      child.kill();
-    }
-  } else {
-    child.kill('SIGTERM');
-  }
-}
-
-function buildEngineBins(): void {
-  const env: NodeJS.ProcessEnv = { ...process.env };
-  if (!env.RUSTUP_HOME) {
-    env.RUSTUP_HOME =
-      process.platform === 'win32'
-        ? 'D:/Rust/.rustup'
-        : path.join(process.env.HOME ?? tmpdir(), '.rustup');
-  }
-  if (!env.CARGO_HOME) {
-    env.CARGO_HOME =
-      process.platform === 'win32'
-        ? 'F:/.cargo'
-        : path.join(process.env.HOME ?? tmpdir(), '.cargo');
-  }
-  try {
-    execFileSync('cargo', ['build', '-p', 'basaka-engine', '--bins'], {
-      cwd: repoRoot,
-      env,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-  } catch (error) {
-    const err = error as { stderr?: string; stdout?: string; message?: string };
-    throw new Error(
-      `cargo build -p basaka-engine --bins failed:\n${err.stderr ?? ''}\n${err.stdout ?? ''}\n${
-        err.message ?? ''
-      }`,
-    );
-  }
-  if (!existsSync(engineBin)) {
-    throw new Error(`engine binary not found after build: ${engineBin}`);
-  }
-  if (!existsSync(fixtureAgentBin)) {
-    throw new Error(`fixture agent binary not found after build: ${fixtureAgentBin}`);
-  }
-}
+import type { WorktreeInfo } from '../../src/engine/types';
+import {
+  buildEngineBins,
+  commitFile,
+  concatBytes,
+  containsAscii,
+  createCollector,
+  createTempDir,
+  fixtureAgentBin,
+  git,
+  handlersFor,
+  initTestRepo,
+  maxSeq,
+  sleep,
+  startEngine,
+  waitFor,
+  type Collected,
+  type EngineHandle,
+} from './helpers';
 
 let tempDir = '';
 let repoDir = '';
-let engineChild: ChildProcess | null = null;
+let engine: EngineHandle | null = null;
 let connection: EngineConnection;
 let bridge: HttpBridge;
 let bridgeC: HttpBridge | null = null;
@@ -237,15 +50,9 @@ let collectedC: Collected | null = null;
 beforeAll(async () => {
   buildEngineBins();
 
-  tempDir = mkdtempSync(path.join(tmpdir(), 'basaka-e2e-'));
+  tempDir = createTempDir('basaka-e2e-');
   repoDir = path.join(tempDir, 'repo');
-  mkdirSync(repoDir, { recursive: true });
-  git(repoDir, ['init', '-q', '-b', 'main']);
-  git(repoDir, ['config', 'user.name', 'Basaka E2E']);
-  git(repoDir, ['config', 'user.email', 'e2e@example.com']);
-  git(repoDir, ['config', 'core.autocrlf', 'false']);
-  git(repoDir, ['config', 'commit.gpgsign', 'false']);
-  git(repoDir, ['config', 'tag.gpgsign', 'false']);
+  initTestRepo(repoDir);
 
   const c1 = commitFile(repoDir, 'one.txt', 'one\n', 'commit one');
   const c2 = commitFile(repoDir, 'two.txt', 'two\n', 'commit two');
@@ -270,62 +77,17 @@ beforeAll(async () => {
   );
 
   const tokenFile = path.join(tempDir, 'engine.token');
-  const engineEnv: NodeJS.ProcessEnv = {
-    ...process.env,
-    BASAKA_HOME: path.join(tempDir, 'basaka-home'),
-    BASAKA_USER_CLAUDE_SETTINGS: settingsPath,
-    BASAKA_CLAUDE_BIN: fixtureAgentBin,
-    FAKE_AGENT_MODE: 'interactive',
-  };
-  const child = spawn(
-    engineBin,
-    ['--repo', repoDir, '--port', '0', '--token-file', tokenFile],
-    {
-      cwd: repoRoot,
-      env: engineEnv,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true,
+  engine = await startEngine({
+    repoDir,
+    tokenFile,
+    env: {
+      BASAKA_HOME: path.join(tempDir, 'basaka-home'),
+      BASAKA_USER_CLAUDE_SETTINGS: settingsPath,
+      BASAKA_CLAUDE_BIN: fixtureAgentBin,
+      FAKE_AGENT_MODE: 'interactive',
     },
-  );
-  engineChild = child;
-  let stdout = '';
-  let stderr = '';
-  child.stderr?.on('data', (chunk: Buffer) => {
-    stderr += chunk.toString();
   });
-  const addressLine = await new Promise<string>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      reject(
-        new Error(`engine did not print its address; stdout=${stdout} stderr=${stderr}`),
-      );
-    }, 20000);
-    child.stdout?.on('data', (chunk: Buffer) => {
-      stdout += chunk.toString();
-      const newline = stdout.indexOf('\n');
-      if (newline >= 0) {
-        clearTimeout(timer);
-        resolve(stdout.slice(0, newline).trim());
-      }
-    });
-    child.once('exit', (code) => {
-      clearTimeout(timer);
-      reject(new Error(`engine exited early (code ${code}); stderr=${stderr}`));
-    });
-  });
-  const info = JSON.parse(addressLine) as { address: string; port: number };
-  if (!info.address || !info.port) {
-    throw new Error(`unexpected engine address line: ${addressLine}`);
-  }
-
-  const token = await waitFor('engine token file', 5000, () => {
-    if (!existsSync(tokenFile)) {
-      return undefined;
-    }
-    const value = readFileSync(tokenFile, 'utf8').trim();
-    return value.length > 0 ? value : undefined;
-  });
-
-  connection = { baseUrl: `http://${info.address}`, token };
+  connection = engine.connection;
   collected = createCollector();
   bridge = new HttpBridge(connection);
   bridge.connect(handlersFor(collected));
@@ -344,11 +106,10 @@ afterAll(async () => {
   } catch {
     // ignore
   }
-  if (engineChild) {
-    killTree(engineChild);
-    engineChild = null;
+  if (engine) {
+    await engine.stop();
+    engine = null;
   }
-  await sleep(300);
   if (tempDir) {
     try {
       rmSync(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });

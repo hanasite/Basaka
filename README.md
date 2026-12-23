@@ -14,9 +14,24 @@
 - [PLATFORM_COMPAT.md](docs/PLATFORM_COMPAT.md)
 - [MVP_SCOPE.md](docs/MVP_SCOPE.md)
 
-阶段笔记：[docs/PHASE2_NOTES.md](docs/PHASE2_NOTES.md) · [docs/PHASE3_NOTES.md](docs/PHASE3_NOTES.md)
+阶段笔记：[docs/PHASE2_NOTES.md](docs/PHASE2_NOTES.md) · [docs/PHASE3_NOTES.md](docs/PHASE3_NOTES.md) · [docs/PHASE4_NOTES.md](docs/PHASE4_NOTES.md)
 
-（状态：Phase 3 — 引擎 `/ws` 网关 + React/TS Canvas 前端 + Tauri 2 桌面壳，开发中。）
+（状态：Phase 4 — 在 Phase 3（`/ws` 网关 + Canvas 前端 + Tauri 2 壳）之上加入
+Diff Review 与人工确认的 Merge Gate 界面。）
+
+## Phase 4 功能（Diff Review + Merge Gate）
+
+- **Merge 标签页**：选择源分支/目标分支/策略（`merge_commit` / `fast_forward` /
+  `squash`）→ Preflight 查看 `clean` 或冲突文件列表 → 查看分支 diff（三点
+  merge-base diff）→ 人工 `Approve` → `Execute merge`；冲突/过期/失败态只允许
+  重新预检、取消或拒绝，不能绕过批准直接执行。
+- **DiffView**：文件列表（新增/删除行统计、二进制提示、重命名箭头、已读标记）+
+  hunk/行级着色视图；提交详情页 `Show diff` 可看单个提交的 diff。
+- **Canvas 冲突高亮**：存在冲突 gate 时，源/目标分支对应的 lane 以红色虚线标出。
+- **事件与 RPC 对账**：`merge_gate.*` 事件实时折叠到 `mergeStore`，并以
+  `merge.get` 防抖对账；真实引擎行为（stale 由 approve 直接返回、脏工作区由
+  execute 返回 `WORKTREE_DIRTY` failure 等）见
+  [docs/PHASE4_NOTES.md](docs/PHASE4_NOTES.md)。
 
 ## 快速开始
 
@@ -48,10 +63,16 @@ pnpm desktop:dev
 ```bash
 cargo test --workspace -j 4        # 引擎/核心/CLI 测试
 pnpm web:typecheck                 # 前端类型检查
-pnpm web:test                      # 前端单元测试（Vitest）
+pnpm web:test                      # 前端单元测试（Vitest，jsdom）
+pnpm web:test:integration          # 真实引擎集成测试（engine.e2e + merge.e2e）
 pnpm web:build                     # 构建 apps/web/dist
 pnpm desktop:build                 # Tauri 非打包构建（bundle.active=false）
 ```
+
+`web:test:integration` 会在 `beforeAll` 中执行
+`cargo build -p basaka-engine --bins`（默认 `RUSTUP_HOME=D:/Rust/.rustup`、
+`CARGO_HOME=F:/.cargo`，可用环境变量覆盖），并在临时目录启动真实
+`basaka-engine`；首次运行需先编译引擎。
 
 桌面端与 Web 端共用 loopback HTTP/WS 数据面；Tauri IPC 仅用于连接发现与原生文件夹
 选择，详见 [docs/PHASE3_NOTES.md](docs/PHASE3_NOTES.md)。

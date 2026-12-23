@@ -41,6 +41,37 @@ function decodeBase64(data: string): Uint8Array {
   return bytes;
 }
 
+// Engine RPC errors arrive as `{ok:false, error:{code,message}}`; some
+// transports/tests use the flat `{ok:false, code, message}` shape. Accept both.
+function rpcErrorFromBody(method: string, body: unknown): RpcError | null {
+  if (!body || typeof body !== 'object') {
+    return null;
+  }
+  const envelope = body as {
+    code?: unknown;
+    message?: unknown;
+    error?: { code?: unknown; message?: unknown } | null;
+  };
+  const nested =
+    envelope.error && typeof envelope.error === 'object' ? envelope.error : null;
+  const code =
+    typeof envelope.code === 'string'
+      ? envelope.code
+      : typeof nested?.code === 'string'
+        ? nested.code
+        : null;
+  if (code === null) {
+    return null;
+  }
+  const message =
+    typeof envelope.message === 'string'
+      ? envelope.message
+      : typeof nested?.message === 'string'
+        ? nested.message
+        : `RPC ${method} failed with code ${code}`;
+  return new RpcError(code, message);
+}
+
 export class HttpBridge implements PlatformBridge {
   readonly kind = 'web' as const;
 
@@ -87,25 +118,18 @@ export class HttpBridge implements PlatformBridge {
       }
     }
     if (response.ok && body && typeof body === 'object') {
-      const envelope = body as { ok?: unknown; result?: unknown; code?: unknown; message?: unknown };
+      const envelope = body as { ok?: unknown; result?: unknown };
       if (envelope.ok === true) {
         return envelope.result as T;
       }
-      if (envelope.ok === false && typeof envelope.code === 'string') {
-        const message =
-          typeof envelope.message === 'string'
-            ? envelope.message
-            : `RPC ${method} failed with code ${envelope.code}`;
-        throw new RpcError(envelope.code, message);
+      const error = rpcErrorFromBody(method, body);
+      if (error) {
+        throw error;
       }
     } else if (body && typeof body === 'object') {
-      const envelope = body as { code?: unknown; message?: unknown };
-      if (typeof envelope.code === 'string') {
-        const message =
-          typeof envelope.message === 'string'
-            ? envelope.message
-            : `RPC ${method} failed with code ${envelope.code}`;
-        throw new RpcError(envelope.code, message);
+      const error = rpcErrorFromBody(method, body);
+      if (error) {
+        throw error;
       }
     }
     throw new RpcError(
