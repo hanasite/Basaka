@@ -118,12 +118,16 @@ impl ConversationStore {
         profile_id: Option<&str>,
     ) -> Result<Conversation> {
         let id = format!("conv_{}", Uuid::new_v4().simple());
+        let profile_id = profile_id
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
         let mut event = NewEvent::engine(EventPayload::ConversationCreated(
             ConversationCreatedPayload {
                 conversation_id: id.clone(),
                 kind,
                 provider_id: provider_id.to_string(),
                 worktree_id: worktree_id.clone(),
+                profile_id,
             },
         ))
         .with_repo(repo_id)
@@ -132,20 +136,6 @@ impl ConversationStore {
             event = event.with_worktree(worktree_id.clone());
         }
         self.store.append(event)?;
-        if let Some(profile_id) = profile_id.filter(|value| !value.is_empty()) {
-            if profile_id != crate::projection::DEFAULT_CONVERSATION_PROFILE {
-                let id_for_update = id.clone();
-                let profile = profile_id.to_string();
-                self.store.with_conn(|conn| {
-                    conn.execute(
-                        "UPDATE conversations SET profile_id = ?1 WHERE id = ?2",
-                        params![profile, id_for_update],
-                    )
-                    .map_err(sql_err)?;
-                    Ok(())
-                })?;
-            }
-        }
         self.get_conversation(&id)?.ok_or_else(|| {
             BasakaError::Internal(format!("conversation {id} missing after creation"))
         })

@@ -648,3 +648,110 @@ async fn hook_http_auth_errors_and_basaka_hook_shim() {
     assert_eq!(status, 200, "{body}");
     server.shutdown().await;
 }
+
+#[cfg(windows)]
+fn pid_alive(pid: u32) -> bool {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(desired_access: u32, inherit: i32, process_id: u32) -> *mut c_void;
+        fn GetExitCodeProcess(handle: *mut c_void, code: *mut u32) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    if pid == 0 {
+        return false;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(handle, &mut code);
+        CloseHandle(handle);
+        ok != 0 && code == STILL_ACTIVE
+    }
+}
+
+#[cfg(unix)]
+fn pid_alive(pid: u32) -> bool {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    unsafe { kill(pid as i32, 0) == 0 }
+}
+
+#[cfg(not(any(windows, unix)))]
+fn pid_alive(_pid: u32) -> bool {
+    false
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn repo_open_stops_live_runs_of_previous_repo() {
+    let env = Phase2Env::new();
+    std::env::set_var("FAKE_AGENT_MODE", "sleep");
+    let repo1 = TestRepo::with_initial_commit();
+    let repo2 = TestRepo::with_initial_commit();
+    let token = "phase2-repo-switch-token";
+    let server = start_server(None, 0, token.to_string()).await.unwrap();
+    let addr = server.addr();
+
+    let (status, body) = rpc(
+        addr,
+        token,
+        "repo.open",
+        json!({ "path": repo1.path().to_string_lossy() }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let first_repo_id = result_ok(&body)["repo_id"].as_str().unwrap().to_string();
+
+    let (status, body) = rpc(addr, token, "conversation.create", json!({})).await;
+    assert_eq!(status, 200, "{body}");
+    let conversation_id = result_ok(&body)["id"].as_str().unwrap().to_string();
+    let (status, body) = rpc(
+        addr,
+        token,
+        "run.start",
+        json!({ "conversation_id": conversation_id }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let run = result_ok(&body);
+    assert_eq!(run["state"], "running");
+    let pid = run["pid"].as_u64().unwrap() as u32;
+    let agent_env = wait_env(&env.env_dir).await;
+    let hook_token = agent_env.get("BASAKA_HOOK_TOKEN").unwrap().clone();
+    assert!(pid_alive(pid), "old agent should be running before switch");
+
+    let (status, body) = rpc(
+        addr,
+        token,
+        "repo.open",
+        json!({ "path": repo2.path().to_string_lossy() }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let second_repo_id = result_ok(&body)["repo_id"].as_str().unwrap().to_string();
+    assert_ne!(first_repo_id, second_repo_id);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while pid_alive(pid) {
+        if std::time::Instant::now() >= deadline {
+            panic!("old repo run pid {pid} survived repo.open switch");
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let (status, _body) = post_hook(addr, Some(&hook_token), SESSION_START_STARTUP).await;
+    assert_eq!(status, 401);
+
+    let (status, body) = rpc(addr, token, "conversation.list", json!({})).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(result_ok(&body).as_array().unwrap().is_empty());
+    server.shutdown().await;
+}

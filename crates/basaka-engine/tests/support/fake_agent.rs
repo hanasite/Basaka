@@ -157,6 +157,16 @@ fn main() {
         ready();
         sleep_forever();
     }
+    if mode == "spawn-child-exit" {
+        if let Some(pid) = spawn_child_sleeper() {
+            if let Some(path) = env_var("FAKE_AGENT_CHILD_PID_FILE") {
+                atomic_write(Path::new(&path), &pid.to_string());
+            }
+        }
+        ready();
+        std::thread::sleep(Duration::from_millis(150));
+        std::process::exit(0);
+    }
 
     // Interactive default: line-oriented echo/commands.
     ready();
@@ -188,6 +198,14 @@ fn main() {
                     "sleep" => {
                         ignore_ctrlc();
                         sleep_forever();
+                    }
+                    "unicode" => {
+                        let chunk = "\u{4e2d}".repeat(1024);
+                        for _ in 0..40 {
+                            let _ = write!(out, "{chunk}");
+                        }
+                        let _ = writeln!(out, "\nUNICODE-DONE");
+                        let _ = out.flush();
                     }
                     other if other.starts_with("exit ") => {
                         let code: i32 = other[5..].trim().parse().unwrap_or(0);

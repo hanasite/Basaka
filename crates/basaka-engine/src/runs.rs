@@ -18,7 +18,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use basaka_agent::claude::{
@@ -154,7 +154,9 @@ struct LiveRun {
     provider_id: String,
     token: String,
     is_resume: bool,
-    pty: Arc<PtySession>,
+    /// Filled immediately after the PTY spawn; the run is registered with its
+    /// hook token before spawn so early hooks are accepted.
+    pty: OnceLock<Arc<PtySession>>,
     started_instant: Instant,
     state: Mutex<LiveState>,
 }
@@ -183,6 +185,23 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Retains at most `max_bytes` bytes from the tail of `text`, moving the cut
+/// point forward to the next UTF-8 character boundary.
+fn trim_to_tail(text: &mut String, max_bytes: usize) {
+    if text.len() <= max_bytes {
+        return;
+    }
+    let mut start = text.len() - max_bytes;
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    if start >= text.len() {
+        text.clear();
+    } else {
+        text.drain(..start);
+    }
 }
 
 fn event_source_for(source: SignalSource) -> EventSource {
@@ -604,87 +623,9 @@ impl RunManager {
             None,
         )?;
 
-        let mut spec = PtySpawnSpec::from_launch_plan(&plan);
-        spec.cols = DEFAULT_COLS;
-        spec.rows = DEFAULT_ROWS;
-        let spawned = match spawn_pty(&spec) {
-            Ok(spawned) => spawned,
-            Err(err) => {
-                let _ = self.append_run_event(
-                    EventPayload::RunStateChanged(RunStateChangedPayload {
-                        run_id: run_id.clone(),
-                        state: RunState::Failed,
-                        reason: Some("spawn_failed".into()),
-                    }),
-                    EventSource::Engine,
-                    &run_id,
-                    &conversation.id,
-                    &worktree_id,
-                    None,
-                );
-                if let Ok(Some(current)) =
-                    self.inner.conversations.get_conversation(&conversation.id)
-                {
-                    if current.state == ConversationState::Active {
-                        let _ = self
-                            .append_conversation_state(&conversation.id, ConversationState::Idle);
-                    }
-                }
-                return Err(err);
-            }
-        };
-        let pid = spawned.session.pid();
-        self.append_run_event(
-            EventPayload::RunStarted(RunStartedPayload {
-                run_id: run_id.clone(),
-                pid,
-            }),
-            EventSource::Engine,
-            &run_id,
-            &conversation.id,
-            &worktree_id,
-            None,
-        )?;
-        self.append_run_event(
-            EventPayload::AgentStarted(AgentStartedPayload {
-                run_id: run_id.clone(),
-                provider_id: conversation.provider_id.clone(),
-                pid,
-            }),
-            EventSource::Engine,
-            &run_id,
-            &conversation.id,
-            &worktree_id,
-            None,
-        )?;
-        self.append_run_event(
-            EventPayload::RunStateChanged(RunStateChangedPayload {
-                run_id: run_id.clone(),
-                state: RunState::Running,
-                reason: Some("spawned".into()),
-            }),
-            EventSource::Engine,
-            &run_id,
-            &conversation.id,
-            &worktree_id,
-            None,
-        )?;
-        if let Some(session_id) = &resume_session_id {
-            self.append_run_event(
-                EventPayload::SessionResumed(SessionResumedPayload {
-                    conversation_id: conversation.id.clone(),
-                    provider_session_id: session_id.clone(),
-                    run_id: run_id.clone(),
-                }),
-                EventSource::Engine,
-                &run_id,
-                &conversation.id,
-                &worktree_id,
-                Some(session_id.as_str()),
-            )?;
-        }
-
-        // Build the observation tracker from the channels actually wired.
+        // Build the observation tracker and transcript state before spawn so
+        // the run (and its hook token) can be registered before any hooks can
+        // arrive from the child process.
         let mut levels = Vec::new();
         if hook_wiring.is_some() && capabilities.hooks {
             levels.push(ObservationLevel::FullHook);
@@ -710,22 +651,6 @@ impl RunManager {
         };
         let tracker = ObservationTracker::with_clock(&levels, resolver_config, clock);
         let initial_observation = tracker.current_level();
-        if initial_observation != ObservationLevel::FullHook {
-            self.append_run_event(
-                EventPayload::SessionObservationDegraded(SessionObservationDegradedPayload {
-                    run_id: run_id.clone(),
-                    from: ObservationLevel::FullHook,
-                    to: initial_observation,
-                    reason: "hooks_unavailable".into(),
-                }),
-                EventSource::Engine,
-                &run_id,
-                &conversation.id,
-                &worktree_id,
-                None,
-            )?;
-        }
-
         let plan_session_id = plan.session_id.clone();
         let (transcript_path, transcript_tail) = if transcript_enabled {
             match &plan_session_id {
@@ -758,10 +683,10 @@ impl RunManager {
             provider_id: conversation.provider_id.clone(),
             token,
             is_resume: resume_session_id.is_some(),
-            pty: spawned.session,
+            pty: OnceLock::new(),
             started_instant: Instant::now(),
             state: Mutex::new(LiveState {
-                state: RunState::Running,
+                state: RunState::Starting,
                 observation: initial_observation,
                 tracker,
                 session_bound,
@@ -780,7 +705,122 @@ impl RunManager {
                 exited: false,
             }),
         });
+        // Hold the state lock while spawning and recording the startup
+        // events: hooks that arrive immediately after spawn find the token in
+        // `live`, block on this mutex, then apply against a Running run with
+        // its run.started/agent.started events already projected.
+        let mut st = lock_unpoisoned(&live_run.state);
         lock_unpoisoned(&self.inner.live).insert(run_id.clone(), live_run.clone());
+
+        let mut spec = PtySpawnSpec::from_launch_plan(&plan);
+        spec.cols = DEFAULT_COLS;
+        spec.rows = DEFAULT_ROWS;
+        let spawned = match spawn_pty(&spec) {
+            Ok(spawned) => spawned,
+            Err(err) => {
+                lock_unpoisoned(&self.inner.live).remove(&run_id);
+                drop(st);
+                let _ = self.append_run_event(
+                    EventPayload::RunStateChanged(RunStateChangedPayload {
+                        run_id: run_id.clone(),
+                        state: RunState::Failed,
+                        reason: Some("spawn_failed".into()),
+                    }),
+                    EventSource::Engine,
+                    &run_id,
+                    &conversation.id,
+                    &worktree_id,
+                    None,
+                );
+                if let Ok(Some(current)) =
+                    self.inner.conversations.get_conversation(&conversation.id)
+                {
+                    if current.state == ConversationState::Active {
+                        let _ = self
+                            .append_conversation_state(&conversation.id, ConversationState::Idle);
+                    }
+                }
+                return Err(err);
+            }
+        };
+        let pid = spawned.session.pid();
+        let _ = live_run.pty.set(spawned.session.clone());
+
+        let startup: Result<()> = (|| {
+            self.append_run_event(
+                EventPayload::RunStarted(RunStartedPayload {
+                    run_id: run_id.clone(),
+                    pid,
+                }),
+                EventSource::Engine,
+                &run_id,
+                &conversation.id,
+                &worktree_id,
+                None,
+            )?;
+            self.append_run_event(
+                EventPayload::AgentStarted(AgentStartedPayload {
+                    run_id: run_id.clone(),
+                    provider_id: conversation.provider_id.clone(),
+                    pid,
+                }),
+                EventSource::Engine,
+                &run_id,
+                &conversation.id,
+                &worktree_id,
+                None,
+            )?;
+            self.append_run_event(
+                EventPayload::RunStateChanged(RunStateChangedPayload {
+                    run_id: run_id.clone(),
+                    state: RunState::Running,
+                    reason: Some("spawned".into()),
+                }),
+                EventSource::Engine,
+                &run_id,
+                &conversation.id,
+                &worktree_id,
+                None,
+            )?;
+            if let Some(session_id) = &resume_session_id {
+                self.append_run_event(
+                    EventPayload::SessionResumed(SessionResumedPayload {
+                        conversation_id: conversation.id.clone(),
+                        provider_session_id: session_id.clone(),
+                        run_id: run_id.clone(),
+                    }),
+                    EventSource::Engine,
+                    &run_id,
+                    &conversation.id,
+                    &worktree_id,
+                    Some(session_id.as_str()),
+                )?;
+            }
+            if initial_observation != ObservationLevel::FullHook {
+                self.append_run_event(
+                    EventPayload::SessionObservationDegraded(SessionObservationDegradedPayload {
+                        run_id: run_id.clone(),
+                        from: ObservationLevel::FullHook,
+                        to: initial_observation,
+                        reason: "hooks_unavailable".into(),
+                    }),
+                    EventSource::Engine,
+                    &run_id,
+                    &conversation.id,
+                    &worktree_id,
+                    None,
+                )?;
+            }
+            Ok(())
+        })();
+        if let Err(err) = startup {
+            lock_unpoisoned(&self.inner.live).remove(&run_id);
+            drop(st);
+            spawned.session.kill_tree();
+            return Err(err);
+        }
+        st.state = RunState::Running;
+        drop(st);
 
         let manager = self.clone();
         let driven = live_run.clone();
@@ -868,15 +908,10 @@ impl RunManager {
         }
         let total = st.pending_output.len() + text.len();
         if total > MAX_PENDING_OUTPUT_BYTES {
-            let excess = total - MAX_PENDING_OUTPUT_BYTES;
-            if excess >= st.pending_output.len() {
-                st.pending_output.clear();
-            } else {
-                st.pending_output.drain(..excess);
-            }
             st.pending_truncated = true;
         }
         st.pending_output.push_str(&text);
+        trim_to_tail(&mut st.pending_output, MAX_PENDING_OUTPUT_BYTES);
 
         if !st.session_bound {
             let mut scan = std::mem::take(&mut st.stdout_tail);
@@ -1088,9 +1123,17 @@ impl RunManager {
             return;
         }
         st.exited = true;
-        // Fallback session binding: the pre-assigned session id is
-        // authoritative when no hook/transcript/stdout bound it earlier.
-        if !st.session_bound {
+        let clean_exit = exit.signal.is_none() && exit.exit_code == Some(0);
+        // Fallback session binding only when there is evidence that the agent
+        // actually created a session (hook/transcript/stdout ids already bind
+        // earlier), the transcript file exists, or the process exited cleanly.
+        // A failed launch must not leave a bogus session id for --resume.
+        let transcript_present = st
+            .transcript_path
+            .as_ref()
+            .map(|path| path.is_file())
+            .unwrap_or(false);
+        if !st.session_bound && (clean_exit || transcript_present) {
             if let Some(session_id) = st
                 .provider_session_id
                 .clone()
@@ -1100,10 +1143,9 @@ impl RunManager {
             }
         }
         let stop_requested = st.stop_requested;
-        let ok = exit.signal.is_none() && exit.exit_code == Some(0);
         let (target, reason) = if stop_requested {
             (RunState::Completed, "stopped")
-        } else if ok {
+        } else if clean_exit {
             (RunState::Completed, "exit_zero")
         } else {
             (RunState::Failed, "exit_nonzero")
@@ -1145,9 +1187,11 @@ impl RunManager {
         }
         {
             let mut finished = lock_unpoisoned(&self.inner.finished);
-            finished.push_back((run.run_id.clone(), run.pty.ring()));
-            while finished.len() > FINISHED_OUTPUT_RINGS {
-                finished.pop_front();
+            if let Some(pty) = run.pty.get() {
+                finished.push_back((run.run_id.clone(), pty.ring()));
+                while finished.len() > FINISHED_OUTPUT_RINGS {
+                    finished.pop_front();
+                }
             }
         }
         drop(st);
@@ -1295,7 +1339,11 @@ impl RunManager {
                 st.stop_requested = true;
             }
         }
-        let _ = run.pty.write_input(b"\x03");
+        let pty = run
+            .pty
+            .get()
+            .ok_or_else(|| BasakaError::Internal(format!("run {run_id} is still starting")))?;
+        let _ = pty.write_input(b"\x03");
         let deadline = tokio::time::Instant::now() + self.inner.config.stop_grace;
         while tokio::time::Instant::now() < deadline {
             if !self.is_live(run_id) {
@@ -1304,7 +1352,7 @@ impl RunManager {
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
         if self.is_live(run_id) {
-            run.pty.kill_tree();
+            pty.kill_tree();
             let kill_deadline = tokio::time::Instant::now() + STOP_KILL_WAIT;
             while tokio::time::Instant::now() < kill_deadline {
                 if !self.is_live(run_id) {
@@ -1324,6 +1372,25 @@ impl RunManager {
             .ok_or_else(|| BasakaError::Internal(format!("run {run_id} missing after exit")))
     }
 
+    /// Stop every live run managed by this instance. Used before a server
+    /// switches repositories so old agent processes do not become orphaned
+    /// behind an unreachable hook endpoint.
+    pub async fn stop_all_runs(&self) -> Result<()> {
+        let run_ids: Vec<String> = lock_unpoisoned(&self.inner.live).keys().cloned().collect();
+        let mut first_error = None;
+        for run_id in run_ids {
+            if let Err(err) = self.stop_run(&run_id).await {
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
+        }
+        match first_error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
     /// Write terminal input to a live run. When `submit` is true a carriage
     /// return is appended (Enter in the agent TUI).
     pub fn input(&self, run_id: &str, text: &str, submit: bool) -> Result<usize> {
@@ -1340,7 +1407,11 @@ impl RunManager {
         if submit {
             data.push(b'\r');
         }
-        run.pty.write_input(&data)
+        let pty = run
+            .pty
+            .get()
+            .ok_or_else(|| BasakaError::Internal(format!("run {run_id} is still starting")))?;
+        pty.write_input(&data)
     }
 
     pub fn resize(&self, run_id: &str, cols: u16, rows: u16) -> Result<()> {
@@ -1358,15 +1429,23 @@ impl RunManager {
             st.cols = cols;
             st.rows = rows;
         }
-        run.pty.resize(cols, rows)
+        let pty = run
+            .pty
+            .get()
+            .ok_or_else(|| BasakaError::Internal(format!("run {run_id} is still starting")))?;
+        pty.resize(cols, rows)
     }
 
     /// Recent output (last 256 KiB ring) plus live state for attach/replay.
     pub fn attach(&self, run_id: &str) -> Result<AttachResult> {
         if let Some(run) = self.live_run(run_id) {
-            let snapshot = run.pty.output_snapshot();
             let st = lock_unpoisoned(&run.state);
-            let pid = run.pty.pid();
+            let pty = run
+                .pty
+                .get()
+                .ok_or_else(|| BasakaError::Internal(format!("run {run_id} is still starting")))?;
+            let snapshot = pty.output_snapshot();
+            let pid = pty.pid();
             return Ok(AttachResult {
                 run_id: run_id.to_string(),
                 live: !st.exited,
@@ -1462,6 +1541,25 @@ mod tests {
             Some(AgentSignal::ToolFinished { name }) if name == "Write"
         ));
         assert_eq!(signals2.last(), Some(&AgentSignal::TurnCompleted));
+    }
+
+    #[test]
+    fn trim_to_tail_respects_char_boundaries() {
+        let mut text = "\u{4e2d}\u{6587}abc\u{1f600}".to_string();
+        let original_len = text.len();
+        trim_to_tail(&mut text, original_len);
+        assert_eq!(text.len(), original_len);
+
+        let mut text = "\u{4e2d}\u{6587}abc".to_string();
+        trim_to_tail(&mut text, 5);
+        assert!(text.len() <= 5);
+        assert!(text.ends_with("abc"));
+        assert!(std::str::from_utf8(text.as_bytes()).is_ok());
+
+        let mut text = "\u{4e2d}\u{6587}".to_string();
+        trim_to_tail(&mut text, 4);
+        assert!(text.len() <= 4);
+        assert_eq!(text, "\u{6587}");
     }
 
     #[test]

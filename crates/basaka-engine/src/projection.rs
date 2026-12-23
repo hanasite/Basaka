@@ -389,6 +389,7 @@ pub fn apply(conn: &Connection, env: &EventEnvelope) -> Result<()> {
                    kind = excluded.kind,
                    provider_id = excluded.provider_id,
                    worktree_id = excluded.worktree_id,
+                   profile_id = excluded.profile_id,
                    updated_seq = excluded.updated_seq",
                 params![
                     p.conversation_id,
@@ -396,7 +397,10 @@ pub fn apply(conn: &Connection, env: &EventEnvelope) -> Result<()> {
                     enum_str(&p.kind)?,
                     p.provider_id,
                     p.worktree_id,
-                    DEFAULT_CONVERSATION_PROFILE,
+                    p.profile_id
+                        .as_deref()
+                        .filter(|value| !value.is_empty())
+                        .unwrap_or(DEFAULT_CONVERSATION_PROFILE),
                     DEFAULT_CONVERSATION_TITLE,
                     enum_str(&basaka_core::agent::ConversationState::Active)?,
                     ts,

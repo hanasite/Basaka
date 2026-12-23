@@ -446,7 +446,7 @@ async fn dispatch(
                 .await
                 .as_ref()
                 .map(|open| open.service.clone());
-            if let Some(service) = active {
+            if let Some(service) = &active {
                 let probe_path = params.path.clone();
                 let probe = tokio::task::spawn_blocking(move || basaka_git::open(&probe_path))
                     .await
@@ -473,6 +473,16 @@ async fn dispatch(
                 "repository": service.repo_info(),
                 "latest_seq": service.store().latest_seq().map_err(RpcCallError::basaka)?,
             });
+            // Stop live runs on the previous repository before swapping: its
+            // hook URL is about to be replaced and its agent processes would
+            // otherwise keep running without a manager.
+            if let Some(old_service) = active {
+                old_service
+                    .run_manager()
+                    .stop_all_runs()
+                    .await
+                    .map_err(RpcCallError::basaka)?;
+            }
             // Start monitoring for the new repository, then swap it in;
             // dropping the previous OpenRepo aborts its watcher/reconcile tasks.
             let open = OpenRepo::start(service);

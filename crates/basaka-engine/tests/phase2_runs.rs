@@ -898,6 +898,210 @@ async fn output_ring_truncation_is_reported_by_attach() {
 }
 
 #[tokio::test]
+async fn unicode_spam_over_pending_cap_completes_without_panic() {
+    let h = harness("unicode", &[], |config, _| {
+        config.output_throttle = Duration::from_secs(5);
+        config.transcript_poll_interval = None;
+        config.tick_interval = Duration::from_secs(3600);
+        config.stop_grace = Duration::from_millis(200);
+    });
+    let manager = &h.manager;
+    let conversation = manager
+        .create_conversation(ConversationKind::Top, None, None, None)
+        .unwrap();
+    let run = manager.start_run(&conversation.id).await.unwrap();
+    wait_for(
+        Duration::from_secs(10),
+        || {
+            let attached = manager.attach(&run.id).ok()?;
+            attached.output.contains("FAKE-AGENT-READY").then_some(())
+        },
+        "agent ready",
+    )
+    .await;
+
+    manager.input(&run.id, "unicode", true).unwrap();
+    wait_for(
+        Duration::from_secs(15),
+        || {
+            let attached = manager.attach(&run.id).ok()?;
+            attached.output.contains("UNICODE-DONE").then_some(())
+        },
+        "unicode spam output",
+    )
+    .await;
+    manager.input(&run.id, "quit", true).unwrap();
+    let done = wait_for(
+        Duration::from_secs(10),
+        || {
+            let run = manager.get_run(&run.id).ok()??;
+            (!run.state.is_live()).then_some(run)
+        },
+        "unicode run exit",
+    )
+    .await;
+    assert_eq!(done.state, RunState::Completed);
+    assert_eq!(done.exit_code, Some(0));
+    let events = events_all(manager);
+    assert!(events
+        .iter()
+        .any(|event| matches!(&event.payload, EventPayload::RunExited(p) if p.run_id == run.id)));
+    assert!(events
+        .iter()
+        .any(|event| matches!(&event.payload, EventPayload::AgentExited(p) if p.run_id == run.id)));
+
+    // Clean exit binds the pre-assigned session id as a fallback.
+    let args_text = wait_for(
+        Duration::from_secs(10),
+        || std::fs::read_to_string(&h.args_file).ok(),
+        "args file",
+    )
+    .await;
+    let lines: Vec<&str> = args_text.lines().collect();
+    let idx = lines
+        .iter()
+        .position(|line| *line == "--session-id")
+        .expect("--session-id in argv");
+    let session_id = lines[idx + 1];
+    assert_eq!(
+        manager
+            .get_conversation(&conversation.id)
+            .unwrap()
+            .unwrap()
+            .provider_session_id
+            .as_deref(),
+        Some(session_id)
+    );
+}
+
+#[tokio::test]
+async fn failed_run_does_not_bind_session_and_next_run_uses_new_session_id() {
+    let h = harness(
+        "failed-bind",
+        &[("FAKE_AGENT_MODE", "exit:5")],
+        |config, _| {
+            config.transcript_poll_interval = None;
+            config.stop_grace = Duration::from_millis(200);
+        },
+    );
+    let manager = &h.manager;
+    let conversation = manager
+        .create_conversation(ConversationKind::Top, None, None, None)
+        .unwrap();
+    let first = manager.start_run(&conversation.id).await.unwrap();
+    let first_done = wait_for(
+        Duration::from_secs(10),
+        || {
+            let run = manager.get_run(&first.id).ok()??;
+            (!run.state.is_live()).then_some(run)
+        },
+        "first failed run",
+    )
+    .await;
+    assert_eq!(first_done.state, RunState::Failed);
+    assert!(manager
+        .list_sessions(Some(&conversation.id))
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        manager
+            .get_conversation(&conversation.id)
+            .unwrap()
+            .unwrap()
+            .provider_session_id,
+        None
+    );
+    assert!(!events_all(manager)
+        .iter()
+        .any(|event| matches!(&event.payload, EventPayload::SessionBound(_))));
+
+    let args1 = wait_for(
+        Duration::from_secs(10),
+        || std::fs::read_to_string(&h.args_file).ok(),
+        "first args file",
+    )
+    .await;
+    assert!(args1.contains("--session-id"));
+    let first_session = args1
+        .lines()
+        .skip_while(|line| *line != "--session-id")
+        .nth(1)
+        .unwrap()
+        .to_string();
+    std::fs::remove_file(&h.args_file).unwrap();
+
+    let second = manager.start_run(&conversation.id).await.unwrap();
+    assert_ne!(second.id, first.id);
+    let args2 = wait_for(
+        Duration::from_secs(10),
+        || std::fs::read_to_string(&h.args_file).ok(),
+        "second args file",
+    )
+    .await;
+    assert!(args2.contains("--session-id"));
+    assert!(!args2.contains("--resume"));
+    let second_session = args2
+        .lines()
+        .skip_while(|line| *line != "--session-id")
+        .nth(1)
+        .unwrap()
+        .to_string();
+    assert_ne!(first_session, second_session);
+
+    wait_for(
+        Duration::from_secs(10),
+        || {
+            let run = manager.get_run(&second.id).ok()??;
+            (!run.state.is_live()).then_some(())
+        },
+        "second failed run",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn conversation_profile_survives_projection_rebuild() {
+    let h = harness("profile-rebuild", &[], |config, _| {
+        config.transcript_poll_interval = None;
+        config.stop_grace = Duration::from_millis(200);
+        let mut profile = config.profiles.get("claude-default").unwrap().clone();
+        profile.id = "custom-profile".into();
+        profile.env.insert(
+            "ANTHROPIC_DEFAULT_SONNET_MODEL".to_string(),
+            "custom-model".to_string(),
+        );
+        config
+            .profiles
+            .insert("custom-profile".to_string(), profile);
+    });
+    let manager = &h.manager;
+    let conversation = manager
+        .create_conversation(ConversationKind::Top, None, None, Some("custom-profile"))
+        .unwrap();
+    let created = events_all(manager)
+        .into_iter()
+        .find_map(|event| match event.payload {
+            EventPayload::ConversationCreated(payload) => Some(payload),
+            _ => None,
+        })
+        .expect("conversation.created event");
+    assert_eq!(created.profile_id.as_deref(), Some("custom-profile"));
+
+    manager.store().rebuild().unwrap();
+    let rebuilt = manager.get_conversation(&conversation.id).unwrap().unwrap();
+    assert_eq!(rebuilt.id, conversation.id);
+
+    let run = manager.start_run(&conversation.id).await.unwrap();
+    let env = read_env_file(&h.env_dir).await;
+    assert_eq!(
+        env.get("ANTHROPIC_DEFAULT_SONNET_MODEL")
+            .map(String::as_str),
+        Some("custom-model")
+    );
+    manager.stop_run(&run.id).await.unwrap();
+}
+
+#[tokio::test]
 async fn default_silence_threshold_is_two_minutes() {
     assert_eq!(DEFAULT_SILENCE_THRESHOLD, Duration::from_secs(120));
 }

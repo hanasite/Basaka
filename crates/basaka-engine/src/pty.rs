@@ -15,7 +15,6 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -163,7 +162,6 @@ pub struct PtySession {
     _child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
     pid: u32,
     ring: Arc<OutputRing>,
-    exited: Arc<AtomicBool>,
 }
 
 impl PtySession {
@@ -247,9 +245,13 @@ impl PtySession {
 
 impl Drop for PtySession {
     fn drop(&mut self) {
-        if !self.exited.load(Ordering::SeqCst) {
-            self.kill_tree();
-        }
+        // Always clean the process group/descendants: the root may have
+        // exited normally while leaving children behind.
+        // [pending verification] On Windows `taskkill /T /F` cannot walk a
+        // tree whose root already exited; the integration test passes, which
+        // suggests ConPTY/portable-pty teardown also closes console-attached
+        // descendants, but a Job Object would make that guarantee explicit.
+        self.kill_tree();
     }
 }
 
@@ -312,7 +314,6 @@ pub fn spawn_pty(spec: &PtySpawnSpec) -> Result<SpawnedPty> {
     };
 
     let ring = Arc::new(OutputRing::new(OUTPUT_RING_BYTES));
-    let exited = Arc::new(AtomicBool::new(false));
     let (output_tx, output_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let (exit_tx, exit_rx) = oneshot::channel::<PtyExit>();
 
@@ -358,7 +359,6 @@ pub fn spawn_pty(spec: &PtySpawnSpec) -> Result<SpawnedPty> {
     // Waiter thread: polls try_wait so the child killer stays accessible.
     let child = Arc::new(Mutex::new(child));
     let wait_child = child.clone();
-    let wait_exited = exited.clone();
     let waiter_thread = thread::Builder::new()
         .name("basaka-pty-waiter".into())
         .spawn(move || {
@@ -386,7 +386,6 @@ pub fn spawn_pty(spec: &PtySpawnSpec) -> Result<SpawnedPty> {
                     Err(_) => break,
                 }
             }
-            wait_exited.store(true, Ordering::SeqCst);
             let _ = exit_tx.send(reported);
         })
         .map_err(BasakaError::Io)?;
@@ -401,7 +400,6 @@ pub fn spawn_pty(spec: &PtySpawnSpec) -> Result<SpawnedPty> {
         _child: child,
         pid,
         ring,
-        exited,
     });
     Ok(SpawnedPty {
         session,

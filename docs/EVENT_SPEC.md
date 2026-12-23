@@ -79,7 +79,7 @@
 ### 3.4 Conversation / Session / Run
 | type | payload |
 |---|---|
-| `conversation.created` | `{conversation_id, kind, provider_id, worktree_id?}` |
+| `conversation.created` | `{conversation_id, kind, provider_id, worktree_id?, profile_id?}` |
 | `conversation.state_changed` | `{conversation_id, state}` |
 | `run.created` | `{run_id, conversation_id, worktree_id}` |
 | `run.started` | `{run_id, pid}` |

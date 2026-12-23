@@ -196,6 +196,8 @@ pub struct ConversationCreatedPayload {
     pub provider_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_id: Option<WorktreeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -700,6 +702,7 @@ mod tests {
                 kind: ConversationKind::Lane,
                 provider_id: "claude".into(),
                 worktree_id: Some("w1".into()),
+                profile_id: None,
             }),
             EventPayload::ConversationStateChanged(ConversationStateChangedPayload {
                 conversation_id: "c1".into(),

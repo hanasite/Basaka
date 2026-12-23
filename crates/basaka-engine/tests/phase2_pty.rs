@@ -260,3 +260,43 @@ async fn pty_kill_tree_terminates_child_processes() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
+
+#[tokio::test]
+async fn pty_drop_cleans_descendants_after_root_exit() {
+    let temp = TempDir::new("orphan");
+    let pid_file = temp.path().join("child.pid");
+    let pid_file_str = pid_file.to_string_lossy().into_owned();
+    let spawned = spawn_pty(&spec(
+        &temp,
+        &[
+            ("FAKE_AGENT_MODE", "spawn-child-exit"),
+            ("FAKE_AGENT_CHILD_PID_FILE", &pid_file_str),
+        ],
+    ))
+    .unwrap();
+    let basaka_engine::pty::SpawnedPty {
+        session,
+        output_rx: _keep_rx,
+        exit_rx,
+    } = spawned;
+    let exit = tokio::time::timeout(Duration::from_secs(10), exit_rx)
+        .await
+        .expect("root exit timeout")
+        .unwrap();
+    assert_eq!(exit.exit_code, Some(0));
+    let child_pid: u32 = wait_for_file(&pid_file, Duration::from_secs(5))
+        .await
+        .trim()
+        .parse()
+        .expect("child pid");
+    assert!(pid_alive(child_pid), "helper child should outlive root");
+
+    drop(session);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while pid_alive(child_pid) {
+        if std::time::Instant::now() >= deadline {
+            panic!("descendant process {child_pid} survived session drop");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
