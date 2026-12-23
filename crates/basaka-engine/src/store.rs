@@ -99,6 +99,13 @@ CREATE TABLE IF NOT EXISTS merge_gates (
   failure_message TEXT,
   updated_seq INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS merge_gate_records (
+  id TEXT PRIMARY KEY,
+  repo_id TEXT NOT NULL,
+  data TEXT NOT NULL,
+  updated_seq INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_merge_gate_records_repo ON merge_gate_records(repo_id);
 CREATE TABLE IF NOT EXISTS commits (
   oid TEXT PRIMARY KEY,
   repo_id TEXT NOT NULL,
@@ -363,6 +370,26 @@ impl EventStore {
     /// `(source, source_event_id)` already exists, the existing envelope is
     /// returned and nothing is written.
     pub fn append(&self, new: NewEvent) -> Result<EventEnvelope> {
+        self.append_inner(new, None)
+    }
+
+    /// Append one merge gate event and persist the full engine-side gate
+    /// record (`record_json`) in the same SQLite transaction.
+    pub fn append_gate_event(
+        &self,
+        new: NewEvent,
+        gate_id: &str,
+        repo_id: &str,
+        record_json: &str,
+    ) -> Result<EventEnvelope> {
+        self.append_inner(new, Some((gate_id, repo_id, record_json)))
+    }
+
+    fn append_inner(
+        &self,
+        new: NewEvent,
+        gate_record: Option<(&str, &str, &str)>,
+    ) -> Result<EventEnvelope> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction().map_err(sql_err)?;
 
@@ -446,6 +473,18 @@ impl EventStore {
             payload: new.payload,
         };
         projection::apply(&tx, &envelope)?;
+        if let Some((gate_id, repo_id, record_json)) = gate_record {
+            tx.execute(
+                "INSERT INTO merge_gate_records (id, repo_id, data, updated_seq)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(id) DO UPDATE SET
+                   repo_id = excluded.repo_id,
+                   data = excluded.data,
+                   updated_seq = excluded.updated_seq",
+                params![gate_id, repo_id, record_json, seq],
+            )
+            .map_err(sql_err)?;
+        }
         tx.commit().map_err(sql_err)?;
         drop(conn);
 
@@ -550,6 +589,35 @@ impl EventStore {
     pub fn refs(&self, repo_id: &str) -> Result<Vec<RefRow>> {
         let conn = self.lock_conn()?;
         query_refs(&conn, Some(repo_id))
+    }
+
+    /// Full engine-side merge gate record JSON, if present.
+    pub fn merge_gate_record_json(&self, id: &str) -> Result<Option<String>> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT data FROM merge_gate_records WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_err)
+    }
+
+    /// Full engine-side merge gate record JSONs for one repository.
+    pub fn merge_gate_record_jsons(&self, repo_id: &str) -> Result<Vec<String>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT data FROM merge_gate_records WHERE repo_id = ?1 \
+                 ORDER BY updated_seq ASC, id ASC",
+            )
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map(params![repo_id], |row| row.get::<_, String>(0))
+            .map_err(sql_err)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(sql_err)?;
+        Ok(rows)
     }
 
     pub fn merge_gates(&self, repo_id: &str) -> Result<Vec<MergeGateRow>> {

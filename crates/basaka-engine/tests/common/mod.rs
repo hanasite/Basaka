@@ -147,3 +147,88 @@ impl TestRepo {
         self.head_oid()
     }
 }
+
+pub struct HttpResponse {
+    pub status: u16,
+    pub body: String,
+}
+
+/// Minimal HTTP/1.1 client for loopback server tests. Sends `Connection:
+/// close` and reads until EOF; supports Content-Length and chunked bodies.
+pub async fn http_request(
+    addr: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> HttpResponse {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut request = format!("{method} {path} HTTP/1.1\r\n");
+    let mut has_host = false;
+    for (key, value) in headers {
+        if key.eq_ignore_ascii_case("host") {
+            has_host = true;
+        }
+        request.push_str(&format!("{key}: {value}\r\n"));
+    }
+    if !has_host {
+        request.push_str(&format!("Host: 127.0.0.1:{}\r\n", addr.port()));
+    }
+    if let Some(body) = body {
+        request.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            body.len()
+        ));
+    }
+    request.push_str("Connection: close\r\n\r\n");
+    if let Some(body) = body {
+        request.push_str(body);
+    }
+
+    let mut stream = tokio::net::TcpStream::connect(addr)
+        .await
+        .expect("connect to test server");
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .expect("write request");
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.expect("read response");
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let (head, raw_body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or(0);
+    let chunked = head
+        .lines()
+        .any(|line| line.to_ascii_lowercase().contains("transfer-encoding: chunked"));
+    let body = if chunked {
+        decode_chunked(raw_body)
+    } else {
+        raw_body.to_string()
+    };
+    HttpResponse { status, body }
+}
+
+fn decode_chunked(mut raw: &str) -> String {
+    let mut out = String::new();
+    loop {
+        let Some((size_line, rest)) = raw.split_once("\r\n") else {
+            break;
+        };
+        let size = usize::from_str_radix(size_line.trim(), 16).unwrap_or(0);
+        if size == 0 {
+            break;
+        }
+        if rest.len() < size {
+            break;
+        }
+        out.push_str(&rest[..size]);
+        raw = rest[size..].strip_prefix("\r\n").unwrap_or("");
+    }
+    out
+}

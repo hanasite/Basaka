@@ -30,6 +30,7 @@ impl CmdOutput {
 pub struct GitCmd {
     cwd: PathBuf,
     timeout: Option<Duration>,
+    envs: Vec<(String, String)>,
 }
 
 impl GitCmd {
@@ -37,7 +38,15 @@ impl GitCmd {
         Self {
             cwd: cwd.into(),
             timeout: None,
+            envs: Vec::new(),
         }
+    }
+
+    /// Add an environment override for every invocation of this runner.
+    /// Applied on top of the hardened defaults.
+    pub fn with_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.envs.push((key.into(), value.into()));
+        self
     }
 
     /// Run with a wall-clock limit; expiry kills the process and returns
@@ -92,7 +101,11 @@ impl GitCmd {
             .current_dir(&self.cwd)
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("LC_ALL", "C")
-            .env("LANG", "C")
+            .env("LANG", "C");
+        for (key, value) in &self.envs {
+            command.env(key, value);
+        }
+        command
             .stdin(if input.is_some() {
                 Stdio::piped()
             } else {

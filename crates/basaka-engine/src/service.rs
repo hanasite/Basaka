@@ -19,8 +19,9 @@ use basaka_core::worktree::{
     HeadState, RepositoryInfo, ScanResult, ScanTrigger, WorktreeCreateSpec, WorktreeInfo,
 };
 use basaka_core::{BasakaError, Result};
-use basaka_git::GitRepo;
+use basaka_git::{diff_branch, diff_worktree, DiffScope, FileDiff, GitRepo};
 use chrono::Utc;
+use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 
@@ -243,6 +244,7 @@ impl RepoService {
             .await
             .map_err(join_err)??;
         service.scan_now(ScanTrigger::Manual).await?;
+        service.recover_merge_gates().await?;
         Ok(service)
     }
 
@@ -334,7 +336,7 @@ impl RepoService {
         .map_err(join_err)?
     }
 
-    fn scan_locked(&self, trigger: ScanTrigger) -> Result<ScanReport> {
+    pub(crate) fn scan_locked(&self, trigger: ScanTrigger) -> Result<ScanReport> {
         let scan = self.inner.repo.scan()?;
         let pending = self.diff_scan(&scan)?;
         let mut emitted = Vec::with_capacity(pending.len() + 1);
@@ -796,6 +798,131 @@ impl RepoService {
 
     pub fn spawn_default_reconciliation(&self) -> JoinHandle<()> {
         self.spawn_reconciliation(DEFAULT_RECONCILE_INTERVAL)
+    }
+
+    /// Run a blocking repository operation while holding the per-repo async
+    /// lock and advisory file lock. Used by MergeGate transitions.
+    pub(crate) async fn run_locked<F, T>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&RepoService) -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let service = self.clone();
+        let lock = self.inner.op_lock.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || {
+            let _lock = lock;
+            let _file_lock =
+                FileLockGuard::acquire(&service.inner.state_dir, &service.inner.repo_id)?;
+            f(&service)
+        })
+        .await
+        .map_err(join_err)?
+    }
+
+    /// Run a blocking read/build operation on the blocking pool without
+    /// taking the repository write lock.
+    pub(crate) async fn run_blocking<F, T>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&RepoService) -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let service = self.clone();
+        tokio::task::spawn_blocking(move || f(&service))
+            .await
+            .map_err(join_err)?
+    }
+
+    /// Fresh list of refs from git.
+    pub async fn refs_list(&self) -> Result<Vec<RefEntry>> {
+        self.run_blocking(|service| service.inner.repo.list_refs())
+            .await
+    }
+
+    /// Fresh list of worktrees from git.
+    pub async fn worktree_list(&self) -> Result<Vec<WorktreeInfo>> {
+        self.run_blocking(|service| service.inner.repo.list_worktrees())
+            .await
+    }
+
+    /// Combined status snapshot for the `status.get` RPC.
+    pub async fn status_get(&self) -> Result<StatusResult> {
+        self.run_blocking(|service| {
+            let scan = service.inner.repo.scan()?;
+            let merge_gates = service.inner.store.merge_gates(&service.inner.repo_id)?;
+            let latest_seq = service.inner.store.latest_seq()?;
+            Ok(StatusResult {
+                repository: scan.repository,
+                refs: scan.refs,
+                worktrees: scan.worktrees,
+                merge_gates,
+                latest_seq,
+            })
+        })
+        .await
+    }
+
+    pub async fn diff_commit(&self, oid: &str) -> Result<Vec<FileDiff>> {
+        let oid = oid.to_string();
+        self.run_blocking(move |service| service.inner.repo.diff_commit(&oid))
+            .await
+    }
+
+    pub async fn diff_worktree(
+        &self,
+        worktree: Option<&str>,
+        scope: DiffScope,
+    ) -> Result<Vec<FileDiff>> {
+        let worktree = worktree.map(str::to_string);
+        self.run_blocking(move |service| {
+            let path = resolve_worktree_path(service, worktree.as_deref())?;
+            diff_worktree(&path, scope)
+        })
+        .await
+    }
+
+    pub async fn diff_branch(
+        &self,
+        base: &str,
+        branch: &str,
+        worktree: Option<&str>,
+    ) -> Result<Vec<FileDiff>> {
+        let base = base.to_string();
+        let branch = branch.to_string();
+        let worktree = worktree.map(str::to_string);
+        self.run_blocking(move |service| {
+            let path = resolve_worktree_path(service, worktree.as_deref())?;
+            diff_branch(&path, &base, &branch)
+        })
+        .await
+    }
+}
+
+/// Result of `status.get`: fresh git scan plus projected merge gates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusResult {
+    pub repository: RepositoryInfo,
+    pub refs: Vec<RefEntry>,
+    pub worktrees: Vec<WorktreeInfo>,
+    pub merge_gates: Vec<crate::projection::MergeGateRow>,
+    pub latest_seq: i64,
+}
+
+fn resolve_worktree_path(service: &RepoService, selector: Option<&str>) -> Result<PathBuf> {
+    match selector {
+        None => Ok(service.inner.repo.cmd().cwd().to_path_buf()),
+        Some(sel) => {
+            let worktrees = service.inner.repo.list_worktrees()?;
+            if let Some(wt) = worktrees.iter().find(|wt| wt.id == sel) {
+                return Ok(wt.path.clone());
+            }
+            let requested = PathBuf::from(sel);
+            if let Some(wt) = worktrees.iter().find(|wt| wt.path == requested) {
+                return Ok(wt.path.clone());
+            }
+            Err(BasakaError::Internal(format!(
+                "unknown worktree selector: {sel}"
+            )))
+        }
     }
 }
 
