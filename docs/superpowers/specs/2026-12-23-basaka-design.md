@@ -128,7 +128,38 @@ Basaka 的切入点：把 git DAG 当作 agent 工作的共享时间线。轨道
 - 改进 3：通信拓扑从 coordinator 中心扩展为 1:1、1:多、全局，跨 Run/跨分支可达。
 - 改进 4：任务分层：人类对接 agent → 分支 agent → 子任务。
 
-## 9. 参考
+## 9. 决策：Git 优先与适配层架构
+
+### 9.1 方向选择（已定）
+第一版采用 **Git 优先**：图、合并、冲突是主角，agent 是挂在轨道上的会话。理由：Agent 优先的驾驶舱形态已有 Orca 覆盖；图为中心的合并/冲突决策是空白。Agent 优先的能力可在后续版本借鉴 Orca 补齐。
+
+### 9.2 适配层原则
+各 agent 的事件能力不同：Claude Code 有完整 hooks + transcript；Codex 只有部分通知/日志；其他 CLI 可能只有终端 OSC 标题。因此不定义"每个 agent 必须全部实现"的刚性接口，而是：
+
+- **统一内核事件模型**（最小词汇）：会话生命周期（started / exited）、状态（working / needs-you / idle / done / blocked）、消息投递回执、任务事件。所有 runtime 的输出都归一化成这套事件。
+- **适配器 = 声明式描述 + 可选能力插件**。必须实现的能力只有发现与启动；其余能力按 provider 实现并可缺省，产品 UI 按能力降级展示。
+- **能力分级**：完整观测（hooks + transcript）> 仅日志（transcript 轮询）> 仅终端（OSC/PTY 解析）> 仅启动。UI 必须如实标注当前会话的观测等级。
+
+### 9.3 适配层接口草案（core + 可选 provider）
+Core（必需）：
+- `id` / `displayName` / `detect()`：是否安装、版本。
+- `buildLaunch(profile, worktree)`：返回 argv、env、cwd。
+- `capabilities`：声明的能力集合。
+
+可选 provider：
+- `HookProvider`：向 worktree/用户配置写入 hook，统一回调到 `basaka hook <event>` shim（如 Claude Code 写 `.claude/settings.json`）。
+- `TranscriptProvider`：定位 transcript 文件，增量解析为标准事件（按 session id 关联去重）。
+- `StatusProvider`：从 OSC 标题 / PTY 输出模式推断状态。
+- `Injector`：消息投递方式（stdin 键入 / hook 附加上下文 / MCP 工具收件箱 / 文件收件箱），声明投递语义与延迟。
+- `TaskProvider`：把运行时自带任务工具映射为标准任务事件。
+- `ResumeProvider`：按 session id 重启/恢复。
+
+约定：
+- 标准用 JSON Schema 定义事件与接口（独立规范包），实现自由；不做跨进程 RPC 强制要求。
+- 为无 hook 的 runtime 提供"包装器/旁路"方案：`basaka wrap <agent>` 在 PTY 层拦截输出并推断事件，或监视 transcript 文件。
+- 提供一致性测试夹具：录制真实的 hook 事件 / transcript / PTY 字节流作回放测试，runtime 升级时快速发现解析失效。
+
+## 10. 参考
 
 - Orca: https://orca.dev/docs/cli/orchestration
 - GitButler: https://blog.gitbutler.com/gitbutler-0-23
