@@ -85,7 +85,8 @@ Basaka 的切入点：把 git DAG 当作 agent 工作的共享时间线。轨道
 
 ## 7. 待定项
 
-- 技术栈（已定 Rust 引擎；GUI 壳 Tauri vs GPUI、前端框架待定）
+- 技术栈（已定 Rust 引擎 + Tauri 2 + Web 前端；前端框架待定）
+- VSCode 扩展形态的终端方案（webview xterm vs VSCode 终端 API）
 - v1 是「自主启动 agent」还是「附着到已有会话」，或两者都支持
 - 第一批 adapter 的优先级与 Codex 事件能力实测（v1 已定：CC 完整，Codex 只读验证）
 - 画布渲染方案
@@ -185,9 +186,16 @@ Core（必需）：
 拟定分层：
 - **引擎全部用 Rust**，不绑定 GUI，便于将来出 CLI / headless 模式：git 操作、worktree 管理、adapter 事件归一化与裁决、hook 本地服务、会话管理、持久化。
 - **候选 crate**：`gix`（gitoxide）或 `git2` 读 DAG + 调用 `git` CLI 做写操作与 `merge-tree` 预演；`notify` 监听文件与 ref 变化；`portable-pty` 管理 agent 终端；`tokio` 异步运行时；`axum`/`hyper` 做本地 hook HTTP 服务；`rusqlite` 或 JSON 持久化；`serde` 序列化事件标准。
-- **GUI 壳待定**：Tauri 2（Rust 后端 + Web 前端，参考 GitButler；前端用 Svelte 5 或 React/TS，终端用 xterm.js，画布用 Canvas/WebGL）vs GPUI 原生（Zed 框架，GitButler 0.23 已尝试迁移）。倾向 Tauri，因为画布与终端嵌入生态成熟、迭代快。
+- **GUI 壳（已定）**：Tauri 2 + Web 前端（前端框架待定，倾向 Svelte 5 + TS；终端用 xterm.js，画布用 Canvas/WebGL）。放弃 GPUI 原生方案。
 
-Cargo workspace 建议：`crates/basaka-core`（事件模型）、`crates/basaka-git`、`crates/basaka-agent`、`crates/basaka-hook`、`src-tauri`、前端目录。
+Cargo workspace 建议：`crates/basaka-core`（事件模型）、`crates/basaka-git`、`crates/basaka-agent`、`crates/basaka-hook`、`crates/basaka-engine`（本地服务，可独立运行）、`src-tauri`、前端目录。
+
+### 9.7 分发形态：桌面应用 + 未来 VSCode 扩展（已定方向）
+- 目标是将来发行 VSCode 扩展版本，因此架构必须让前端与引擎可复用，不能把逻辑绑在 Tauri 上。
+- **引擎做成独立本地服务**：`basaka-engine` 作为独立进程运行，通过本地 HTTP/WebSocket 对外提供 git 操作、会话、事件流与 hook 回调。Tauri 桌面端只是"启动引擎 + 嵌入 Web 前端"的外壳。
+- **前端不直接依赖 Tauri API**：核心 UI 只依赖一个平台桥接接口（`PlatformBridge`：窗口控制、文件对话框、打开外部链接等），桌面端实现用 Tauri IPC，VSCode 端实现用 `postMessage` / WebSocket。
+- **VSCode 扩展形态**：扩展启动/连接本地 engine，用 `WebviewPanel` 加载同一套 Web 前端；git worktree 操作与终端会话由扩展侧或 engine 侧统一处理。v1 不实现扩展，但目录结构与接口按此约束设计（禁止 `@tauri-apps/api` 出现在 UI 核心代码中）。
+- 终端渲染：桌面端用 xterm.js + engine 侧 PTY WebSocket；VSCode 端终端可复用 webview 内 xterm.js，或调用 VSCode 终端 API（待定）。
 
 ## 10. 参考
 
