@@ -130,6 +130,47 @@ CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS conversations (
+  id TEXT PRIMARY KEY,
+  repo_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  provider_id TEXT NOT NULL,
+  provider_session_id TEXT,
+  worktree_id TEXT,
+  profile_id TEXT NOT NULL DEFAULT 'claude-default',
+  title TEXT NOT NULL,
+  state TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  last_active_at TEXT NOT NULL,
+  updated_seq INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_conversations_repo ON conversations(repo_id);
+CREATE TABLE IF NOT EXISTS sessions (
+  provider_session_id TEXT PRIMARY KEY,
+  conversation_id TEXT NOT NULL,
+  provider_id TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  resumable INTEGER NOT NULL DEFAULT 1,
+  updated_seq INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_sessions_conversation ON sessions(conversation_id);
+CREATE TABLE IF NOT EXISTS runs (
+  id TEXT PRIMARY KEY,
+  repo_id TEXT NOT NULL,
+  conversation_id TEXT NOT NULL,
+  worktree_id TEXT NOT NULL,
+  provider_id TEXT,
+  pid INTEGER,
+  state TEXT NOT NULL,
+  observation TEXT NOT NULL,
+  started_at TEXT,
+  ended_at TEXT,
+  exit_code INTEGER,
+  created_at TEXT NOT NULL,
+  updated_seq INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_runs_conversation ON runs(conversation_id);
 "#;
 
 /// Fields supplied by a producer; `seq`, `id`, `ts` and `version` are
@@ -184,6 +225,21 @@ impl NewEvent {
 
     pub fn with_lane(mut self, lane_key: impl Into<LaneKey>) -> Self {
         self.lane_key = Some(lane_key.into());
+        self
+    }
+
+    pub fn with_conversation(mut self, conversation_id: impl Into<ConversationId>) -> Self {
+        self.conversation_id = Some(conversation_id.into());
+        self
+    }
+
+    pub fn with_run(mut self, run_id: impl Into<RunId>) -> Self {
+        self.run_id = Some(run_id.into());
+        self
+    }
+
+    pub fn with_session(mut self, session_id: impl Into<String>) -> Self {
+        self.session_id = Some(session_id.into());
         self
     }
 
@@ -362,6 +418,13 @@ impl EventStore {
             .conn
             .lock()
             .map_err(|_| BasakaError::Internal("event store mutex poisoned".into()))
+    }
+
+    /// Run a closure with the store connection. Used by sibling stores that
+    /// read projection tables without writing events directly.
+    pub(crate) fn with_conn<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let conn = self.lock_conn()?;
+        f(&conn)
     }
 
     /// Append one event, updating projections in the same transaction.

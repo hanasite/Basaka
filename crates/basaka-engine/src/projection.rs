@@ -19,7 +19,12 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
 /// Bump when projection table shapes change; `EventStore::open` rebuilds.
-pub const PROJECTION_VERSION: &str = "3";
+pub const PROJECTION_VERSION: &str = "4";
+
+/// Default profile id stored for conversations created without one.
+pub const DEFAULT_CONVERSATION_PROFILE: &str = "claude-default";
+/// Default title for conversations created via `conversation.created`.
+pub const DEFAULT_CONVERSATION_TITLE: &str = "New conversation";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoRow {
@@ -105,6 +110,35 @@ fn require_repo_id(env: &EventEnvelope) -> Result<&str> {
     env.repo_id
         .as_deref()
         .ok_or_else(|| BasakaError::Internal("repo-scoped event missing repo_id".into()))
+}
+
+fn ts_str(ts: &basaka_core::ids::Timestamp) -> String {
+    ts.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+fn apply_session_binding(
+    conn: &Connection,
+    seq: i64,
+    ts: &str,
+    conversation_id: &str,
+    provider_session_id: &str,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO sessions (provider_session_id, conversation_id, provider_id, created_at, resumable, updated_seq)
+         VALUES (?1, ?2, (SELECT provider_id FROM conversations WHERE id = ?2), ?3, 1, ?4)
+         ON CONFLICT(provider_session_id) DO UPDATE SET
+           conversation_id = excluded.conversation_id,
+           provider_id = COALESCE(NULLIF(sessions.provider_id, ''), excluded.provider_id),
+           updated_seq = excluded.updated_seq",
+        params![provider_session_id, conversation_id, ts, seq],
+    )
+    .map_err(sql_err)?;
+    conn.execute(
+        "UPDATE conversations SET provider_session_id = ?1, last_active_at = ?2, updated_seq = ?3 WHERE id = ?4",
+        params![provider_session_id, ts, seq, conversation_id],
+    )
+    .map_err(sql_err)?;
+    Ok(())
 }
 
 /// Branch checked out in a worktree, derived from HEAD state.
@@ -344,8 +378,141 @@ pub fn apply(conn: &Connection, env: &EventEnvelope) -> Result<()> {
         EventPayload::MergeGateRecovered(p) => {
             apply_gate_recovered(conn, seq, p)?;
         }
-        // Events owned by later tasks (conversation/run/session/files) or
-        // carrying no projection state (scan completion, graph page, busy).
+        EventPayload::ConversationCreated(p) => {
+            let repo_id = require_repo_id(env)?;
+            let ts = ts_str(&env.ts);
+            conn.execute(
+                "INSERT INTO conversations (id, repo_id, kind, provider_id, provider_session_id, worktree_id, profile_id, title, state, created_at, last_active_at, updated_seq)
+                 VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, ?7, ?8, ?9, ?9, ?10)
+                 ON CONFLICT(id) DO UPDATE SET
+                   repo_id = excluded.repo_id,
+                   kind = excluded.kind,
+                   provider_id = excluded.provider_id,
+                   worktree_id = excluded.worktree_id,
+                   updated_seq = excluded.updated_seq",
+                params![
+                    p.conversation_id,
+                    repo_id,
+                    enum_str(&p.kind)?,
+                    p.provider_id,
+                    p.worktree_id,
+                    DEFAULT_CONVERSATION_PROFILE,
+                    DEFAULT_CONVERSATION_TITLE,
+                    enum_str(&basaka_core::agent::ConversationState::Active)?,
+                    ts,
+                    seq
+                ],
+            )
+            .map_err(sql_err)?;
+        }
+        EventPayload::ConversationStateChanged(p) => {
+            let ts = ts_str(&env.ts);
+            conn.execute(
+                "UPDATE conversations SET state = ?1, last_active_at = ?2, updated_seq = ?3 WHERE id = ?4",
+                params![enum_str(&p.state)?, ts, seq, p.conversation_id],
+            )
+            .map_err(sql_err)?;
+        }
+        EventPayload::RunCreated(p) => {
+            let repo_id = require_repo_id(env)?;
+            let ts = ts_str(&env.ts);
+            conn.execute(
+                "INSERT INTO runs (id, repo_id, conversation_id, worktree_id, provider_id, pid, state, observation, started_at, ended_at, exit_code, created_at, updated_seq)
+                 VALUES (?1, ?2, ?3, ?4, NULL, NULL, ?5, ?6, NULL, NULL, NULL, ?7, ?8)
+                 ON CONFLICT(id) DO UPDATE SET
+                   repo_id = excluded.repo_id,
+                   conversation_id = excluded.conversation_id,
+                   worktree_id = excluded.worktree_id,
+                   updated_seq = excluded.updated_seq",
+                params![
+                    p.run_id,
+                    repo_id,
+                    p.conversation_id,
+                    p.worktree_id,
+                    enum_str(&basaka_core::agent::RunState::Created)?,
+                    enum_str(&basaka_core::agent::ObservationLevel::FullHook)?,
+                    ts,
+                    seq
+                ],
+            )
+            .map_err(sql_err)?;
+            conn.execute(
+                "UPDATE conversations SET last_active_at = ?1, updated_seq = ?2 WHERE id = ?3",
+                params![ts, seq, p.conversation_id],
+            )
+            .map_err(sql_err)?;
+        }
+        EventPayload::RunStarted(p) => {
+            let ts = ts_str(&env.ts);
+            conn.execute(
+                "UPDATE runs SET pid = ?1, started_at = COALESCE(started_at, ?2), updated_seq = ?3 WHERE id = ?4",
+                params![p.pid as i64, ts, seq, p.run_id],
+            )
+            .map_err(sql_err)?;
+        }
+        EventPayload::RunStateChanged(p) => {
+            conn.execute(
+                "UPDATE runs SET state = ?1, updated_seq = ?2 WHERE id = ?3",
+                params![enum_str(&p.state)?, seq, p.run_id],
+            )
+            .map_err(sql_err)?;
+        }
+        EventPayload::RunExited(p) => {
+            let ts = ts_str(&env.ts);
+            conn.execute(
+                "UPDATE runs SET ended_at = ?1, exit_code = ?2, updated_seq = ?3 WHERE id = ?4",
+                params![ts, p.exit_code.map(i64::from), seq, p.run_id],
+            )
+            .map_err(sql_err)?;
+        }
+        EventPayload::AgentStarted(p) => {
+            conn.execute(
+                "UPDATE runs SET provider_id = ?1, pid = ?2, updated_seq = ?3 WHERE id = ?4",
+                params![p.provider_id, p.pid as i64, seq, p.run_id],
+            )
+            .map_err(sql_err)?;
+        }
+        EventPayload::AgentExited(p) => {
+            conn.execute(
+                "UPDATE runs SET provider_id = ?1, exit_code = COALESCE(exit_code, ?2), updated_seq = ?3 WHERE id = ?4",
+                params![p.provider_id, p.exit_code.map(i64::from), seq, p.run_id],
+            )
+            .map_err(sql_err)?;
+        }
+        EventPayload::SessionBound(p) => {
+            apply_session_binding(
+                conn,
+                seq,
+                &ts_str(&env.ts),
+                &p.conversation_id,
+                &p.provider_session_id,
+            )?;
+        }
+        EventPayload::SessionResumed(p) => {
+            apply_session_binding(
+                conn,
+                seq,
+                &ts_str(&env.ts),
+                &p.conversation_id,
+                &p.provider_session_id,
+            )?;
+        }
+        EventPayload::SessionObservationDegraded(p) => {
+            conn.execute(
+                "UPDATE runs SET observation = ?1, updated_seq = ?2 WHERE id = ?3",
+                params![enum_str(&p.to)?, seq, p.run_id],
+            )
+            .map_err(sql_err)?;
+        }
+        EventPayload::SessionObservationRecovered(p) => {
+            conn.execute(
+                "UPDATE runs SET observation = ?1, updated_seq = ?2 WHERE id = ?3",
+                params![enum_str(&p.to)?, seq, p.run_id],
+            )
+            .map_err(sql_err)?;
+        }
+        // Events owned by later tasks (files) or carrying no projection state
+        // (scan completion, graph page, busy, session.output).
         _ => {}
     }
     Ok(())
@@ -408,6 +575,10 @@ pub fn rebuild(conn: &mut Connection) -> Result<usize> {
     tx.execute("DELETE FROM refs", []).map_err(sql_err)?;
     tx.execute("DELETE FROM merge_gates", []).map_err(sql_err)?;
     tx.execute("DELETE FROM commits", []).map_err(sql_err)?;
+    tx.execute("DELETE FROM conversations", [])
+        .map_err(sql_err)?;
+    tx.execute("DELETE FROM sessions", []).map_err(sql_err)?;
+    tx.execute("DELETE FROM runs", []).map_err(sql_err)?;
     let raws = crate::store::load_all_raw(&tx)?;
     let mut count = 0usize;
     for raw in raws {

@@ -26,6 +26,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 
 use crate::projection::{branch_from_head, RefRow, WorktreeRow};
+use crate::runs::{RunManager, RunManagerConfig};
 use crate::store::{EventStore, NewEvent};
 
 /// Default periodic reconciliation interval (GIT_ENGINE_SPEC section 3).
@@ -54,6 +55,7 @@ struct Inner {
     store: EventStore,
     state_dir: PathBuf,
     op_lock: Arc<AsyncMutex<()>>,
+    run_manager: RunManager,
 }
 
 fn shared_op_lock(repo_id: &str) -> Arc<AsyncMutex<()>> {
@@ -230,6 +232,9 @@ impl RepoService {
 
     async fn from_parts(repo: GitRepo, store: EventStore, state_dir: PathBuf) -> Result<Self> {
         let repo_id = repo.id().to_string();
+        let repo_root = repo.info().root_path.clone();
+        let run_config = RunManagerConfig::new(repo_id.clone(), repo_root);
+        let run_manager = RunManager::new(store.clone(), run_config)?;
         let service = RepoService {
             inner: Arc::new(Inner {
                 op_lock: shared_op_lock(&repo_id),
@@ -237,6 +242,7 @@ impl RepoService {
                 repo_id,
                 store,
                 state_dir,
+                run_manager,
             }),
         };
         let info = service.inner.repo.info().clone();
@@ -251,6 +257,15 @@ impl RepoService {
 
     pub fn store(&self) -> &EventStore {
         &self.inner.store
+    }
+
+    pub fn run_manager(&self) -> &RunManager {
+        &self.inner.run_manager
+    }
+
+    /// Set the hook endpoint URL announced to future agent launches.
+    pub fn set_hook_base_url(&self, url: String) {
+        self.inner.run_manager.set_hook_base_url(Some(url));
     }
 
     pub fn repo_id(&self) -> &str {

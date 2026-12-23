@@ -1,15 +1,32 @@
 //! Engine crate: event store, projection tables, per-repo service, merge gate
-//! state machine, optional debounced file watcher and local HTTP service.
+//! state machine, conversation/run lifecycle with PTY hosting and hook ingest,
+//! optional debounced file watcher and local HTTP service.
 
+pub mod config;
+pub mod conversations;
+pub mod hooks;
 pub mod merge_gate;
 pub mod projection;
+pub mod pty;
+pub mod runs;
 pub mod server;
 pub mod service;
 pub mod store;
 pub mod watcher;
 
+pub use config::{basaka_home, config_dir_for, config_dir_in, BASAKA_HOME_ENV};
+pub use conversations::ConversationStore;
+pub use hooks::{
+    hook_command_for, resolve_hook_command, HookIngestError, HOOK_BIN_ENV, HOOK_TOKEN_ENV,
+    HOOK_URL_ENV,
+};
 pub use merge_gate::MergeGateRecord;
 pub use projection::{branch_from_head, CommitRow, MergeGateRow, RefRow, RepoRow, WorktreeRow};
+pub use pty::{
+    spawn_pty, OutputRing, OutputSnapshot, PtyExit, PtySession, PtySpawnSpec, SpawnedPty,
+    DEFAULT_COLS, DEFAULT_ROWS, OUTPUT_RING_BYTES,
+};
+pub use runs::{AttachResult, HookIngestResult, RunManager, RunManagerConfig};
 pub use server::{
     load_or_create_token, resolve_token_file, start_server, RunningServer, DEFAULT_EVENT_LIMIT,
     MAX_EVENT_LIMIT,

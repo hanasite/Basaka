@@ -20,6 +20,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use basaka_core::agent::ConversationKind;
 use basaka_core::merge::MergeStrategy;
 use basaka_core::worktree::{ScanTrigger, WorktreeBranch, WorktreeCreateSpec};
 use basaka_core::{BasakaError, Result};
@@ -31,6 +32,7 @@ use tokio::sync::RwLock;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+use crate::hooks::HookIngestError;
 use crate::service::RepoService;
 use crate::watcher::RepoWatcher;
 
@@ -121,6 +123,10 @@ pub async fn start_server(
         .await
         .map_err(BasakaError::Io)?;
     let addr = listener.local_addr().map_err(BasakaError::Io)?;
+    let hook_url = format!("http://127.0.0.1:{}/hook", addr.port());
+    if let Some(service) = &initial {
+        service.set_hook_base_url(hook_url);
+    }
     let state = Arc::new(AppState {
         service: RwLock::new(initial.map(OpenRepo::start)),
         token,
@@ -129,6 +135,7 @@ pub async fn start_server(
     let app = Router::new()
         .route("/rpc", post(rpc_handler))
         .route("/events", get(events_handler))
+        .route("/hook", post(hook_handler))
         .with_state(state);
 
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -460,6 +467,7 @@ async fn dispatch(
             let service = RepoService::open(&params.path)
                 .await
                 .map_err(RpcCallError::basaka)?;
+            service.set_hook_base_url(format!("http://127.0.0.1:{}/hook", state.port));
             let result = json!({
                 "repo_id": service.repo_id(),
                 "repository": service.repo_info(),
@@ -792,6 +800,237 @@ async fn dispatch(
             let gates = service.merge_list().await.map_err(RpcCallError::basaka)?;
             to_value(&gates)
         }
+        "conversation.create" => {
+            #[derive(Deserialize)]
+            struct Params {
+                #[serde(default)]
+                kind: Option<ConversationKind>,
+                #[serde(default)]
+                worktree_id: Option<String>,
+                #[serde(default, alias = "provider_id")]
+                provider: Option<String>,
+                #[serde(default, alias = "profile_id")]
+                profile: Option<String>,
+            }
+            let params = parse_params::<RepoParams<Params>>(params)?;
+            let service = require_service(state).await?;
+            check_repo_id(&service, params.repo_id.as_deref())?;
+            let conversation = service
+                .run_manager()
+                .create_conversation(
+                    params.params.kind.unwrap_or(ConversationKind::Top),
+                    params.params.worktree_id,
+                    params.params.provider.as_deref(),
+                    params.params.profile.as_deref(),
+                )
+                .map_err(RpcCallError::basaka)?;
+            to_value(&conversation)
+        }
+        "conversation.list" => {
+            let params = parse_params::<RepoParams<EmptyParams>>(params)?;
+            let service = require_service(state).await?;
+            check_repo_id(&service, params.repo_id.as_deref())?;
+            let conversations = service
+                .run_manager()
+                .list_conversations()
+                .map_err(RpcCallError::basaka)?;
+            to_value(&conversations)
+        }
+        "conversation.archive" => {
+            #[derive(Deserialize)]
+            struct Params {
+                conversation_id: String,
+            }
+            let params = parse_params::<RepoParams<Params>>(params)?;
+            let service = require_service(state).await?;
+            check_repo_id(&service, params.repo_id.as_deref())?;
+            let manager = service.run_manager();
+            let conversation_id = params.params.conversation_id;
+            if manager
+                .get_conversation(&conversation_id)
+                .map_err(RpcCallError::basaka)?
+                .is_none()
+            {
+                return Err(RpcCallError::bad(
+                    "INVALID_PARAMS",
+                    format!("unknown conversation_id: {conversation_id}"),
+                ));
+            }
+            let archived = manager
+                .archive_conversation(&conversation_id)
+                .map_err(RpcCallError::basaka)?;
+            to_value(&archived)
+        }
+        "run.start" => {
+            #[derive(Deserialize)]
+            struct Params {
+                conversation_id: String,
+            }
+            let params = parse_params::<RepoParams<Params>>(params)?;
+            let service = require_service(state).await?;
+            check_repo_id(&service, params.repo_id.as_deref())?;
+            let manager = service.run_manager().clone();
+            let conversation_id = params.params.conversation_id;
+            if manager
+                .get_conversation(&conversation_id)
+                .map_err(RpcCallError::basaka)?
+                .is_none()
+            {
+                return Err(RpcCallError::bad(
+                    "INVALID_PARAMS",
+                    format!("unknown conversation_id: {conversation_id}"),
+                ));
+            }
+            let run = manager
+                .start_run(&conversation_id)
+                .await
+                .map_err(RpcCallError::basaka)?;
+            to_value(&run)
+        }
+        "run.stop" => {
+            #[derive(Deserialize)]
+            struct Params {
+                run_id: String,
+            }
+            let params = parse_params::<RepoParams<Params>>(params)?;
+            let service = require_service(state).await?;
+            check_repo_id(&service, params.repo_id.as_deref())?;
+            let manager = service.run_manager().clone();
+            let run_id = params.params.run_id;
+            if manager
+                .get_run(&run_id)
+                .map_err(RpcCallError::basaka)?
+                .is_none()
+            {
+                return Err(RpcCallError::bad(
+                    "INVALID_PARAMS",
+                    format!("unknown run_id: {run_id}"),
+                ));
+            }
+            let run = manager
+                .stop_run(&run_id)
+                .await
+                .map_err(RpcCallError::basaka)?;
+            to_value(&run)
+        }
+        "run.input" => {
+            #[derive(Deserialize)]
+            struct Params {
+                run_id: String,
+                text: String,
+                #[serde(default)]
+                submit: bool,
+            }
+            let params = parse_params::<RepoParams<Params>>(params)?;
+            let service = require_service(state).await?;
+            check_repo_id(&service, params.repo_id.as_deref())?;
+            let manager = service.run_manager();
+            let run_id = params.params.run_id;
+            if manager
+                .get_run(&run_id)
+                .map_err(RpcCallError::basaka)?
+                .is_none()
+            {
+                return Err(RpcCallError::bad(
+                    "INVALID_PARAMS",
+                    format!("unknown run_id: {run_id}"),
+                ));
+            }
+            let written = manager
+                .input(&run_id, &params.params.text, params.params.submit)
+                .map_err(RpcCallError::basaka)?;
+            Ok(json!({ "run_id": run_id, "written": written }))
+        }
+        "run.resize" => {
+            #[derive(Deserialize)]
+            struct Params {
+                run_id: String,
+                cols: u16,
+                rows: u16,
+            }
+            let params = parse_params::<RepoParams<Params>>(params)?;
+            let service = require_service(state).await?;
+            check_repo_id(&service, params.repo_id.as_deref())?;
+            let manager = service.run_manager();
+            let run_id = params.params.run_id;
+            if manager
+                .get_run(&run_id)
+                .map_err(RpcCallError::basaka)?
+                .is_none()
+            {
+                return Err(RpcCallError::bad(
+                    "INVALID_PARAMS",
+                    format!("unknown run_id: {run_id}"),
+                ));
+            }
+            if params.params.cols == 0 || params.params.rows == 0 {
+                return Err(RpcCallError::bad(
+                    "INVALID_PARAMS",
+                    "cols and rows must be non-zero",
+                ));
+            }
+            manager
+                .resize(&run_id, params.params.cols, params.params.rows)
+                .map_err(RpcCallError::basaka)?;
+            Ok(json!({
+                "run_id": run_id,
+                "cols": params.params.cols,
+                "rows": params.params.rows,
+            }))
+        }
+        "run.attach" => {
+            #[derive(Deserialize)]
+            struct Params {
+                run_id: String,
+            }
+            let params = parse_params::<RepoParams<Params>>(params)?;
+            let service = require_service(state).await?;
+            check_repo_id(&service, params.repo_id.as_deref())?;
+            let manager = service.run_manager();
+            let run_id = params.params.run_id;
+            if manager
+                .get_run(&run_id)
+                .map_err(RpcCallError::basaka)?
+                .is_none()
+            {
+                return Err(RpcCallError::bad(
+                    "INVALID_PARAMS",
+                    format!("unknown run_id: {run_id}"),
+                ));
+            }
+            let attached = manager.attach(&run_id).map_err(RpcCallError::basaka)?;
+            to_value(&attached)
+        }
+        "run.list" => {
+            #[derive(Deserialize)]
+            struct Params {
+                #[serde(default)]
+                conversation_id: Option<String>,
+            }
+            let params = parse_params::<RepoParams<Params>>(params)?;
+            let service = require_service(state).await?;
+            check_repo_id(&service, params.repo_id.as_deref())?;
+            let runs = service
+                .run_manager()
+                .list_runs(params.params.conversation_id.as_deref())
+                .map_err(RpcCallError::basaka)?;
+            to_value(&runs)
+        }
+        "session.list" => {
+            #[derive(Deserialize)]
+            struct Params {
+                #[serde(default)]
+                conversation_id: Option<String>,
+            }
+            let params = parse_params::<RepoParams<Params>>(params)?;
+            let service = require_service(state).await?;
+            check_repo_id(&service, params.repo_id.as_deref())?;
+            let sessions = service
+                .run_manager()
+                .list_sessions(params.params.conversation_id.as_deref())
+                .map_err(RpcCallError::basaka)?;
+            to_value(&sessions)
+        }
         "events.subscribe" => {
             #[derive(Deserialize)]
             struct Params {
@@ -829,6 +1068,66 @@ fn default_graph_limit() -> usize {
 
 fn default_approved_by() -> String {
     "human".to_string()
+}
+
+/// Hook endpoint for the `basaka-hook` shim. Authenticated by the per-run
+/// hook token (bearer), not the engine RPC token.
+async fn hook_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    if !host_allowed(&headers, state.port) {
+        return forbidden("Host header is not a loopback address for this server");
+    }
+    if !origin_allowed(&headers, state.port) {
+        return forbidden("Origin header is not allowed");
+    }
+    let Some(token) = bearer_token(&headers) else {
+        return rpc_error(
+            StatusCode::UNAUTHORIZED,
+            "UNAUTHORIZED",
+            "missing hook bearer token",
+        );
+    };
+    let service = state
+        .service
+        .read()
+        .await
+        .as_ref()
+        .map(|open| open.service.clone());
+    let Some(service) = service else {
+        return rpc_error(
+            StatusCode::UNAUTHORIZED,
+            "UNAUTHORIZED",
+            "no active repository",
+        );
+    };
+    match service.run_manager().ingest_hook(token, &body) {
+        Ok(result) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "result": result })),
+        )
+            .into_response(),
+        Err(HookIngestError::Unauthorized) => rpc_error(
+            StatusCode::UNAUTHORIZED,
+            "UNAUTHORIZED",
+            "invalid hook token",
+        ),
+        Err(HookIngestError::InvalidPayload(message)) => {
+            rpc_error(StatusCode::BAD_REQUEST, "INVALID_HOOK", &message)
+        }
+        Err(HookIngestError::Internal(message)) => {
+            rpc_error(StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL", &message)
+        }
+    }
+}
+
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
 }
 
 async fn events_handler(

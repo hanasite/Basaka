@@ -23,3 +23,4 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "process"] }
 axum = "0.7"
 notify = "6"
+portable-pty = "0.9"
