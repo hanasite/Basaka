@@ -17,8 +17,9 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use crate::projection::{
-    self, enum_from_str, enum_str, lane_display_from_row, merge_gate_from_row, ref_from_row,
-    repo_from_row, sql_err, worktree_from_row, MergeGateRow, RefRow, RepoRow, WorktreeRow,
+    self, commit_from_row, enum_from_str, enum_str, lane_display_from_row, merge_gate_from_row,
+    ref_from_row, repo_from_row, sql_err, worktree_from_row, CommitRow, MergeGateRow, RefRow,
+    RepoRow, WorktreeRow,
 };
 
 pub const EVENT_CHANNEL_CAPACITY: usize = 1024;
@@ -98,6 +99,17 @@ CREATE TABLE IF NOT EXISTS merge_gates (
   failure_message TEXT,
   updated_seq INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS commits (
+  oid TEXT PRIMARY KEY,
+  repo_id TEXT NOT NULL,
+  parents TEXT NOT NULL,
+  author_ts INTEGER NOT NULL,
+  committer_ts INTEGER NOT NULL,
+  subject TEXT NOT NULL,
+  refs TEXT NOT NULL,
+  updated_seq INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_commits_repo ON commits(repo_id);
 CREATE TABLE IF NOT EXISTS lanes_display (
   repo_id TEXT NOT NULL,
   key TEXT NOT NULL,
@@ -543,6 +555,20 @@ impl EventStore {
     pub fn merge_gates(&self, repo_id: &str) -> Result<Vec<MergeGateRow>> {
         let conn = self.lock_conn()?;
         query_merge_gates(&conn, Some(repo_id))
+    }
+
+    /// Commits recorded through `commit.created` events for one repo.
+    pub fn commits(&self, repo_id: &str) -> Result<Vec<CommitRow>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare("SELECT oid, repo_id, parents, author_ts, committer_ts, subject, refs FROM commits WHERE repo_id = ?1 ORDER BY oid")
+            .map_err(sql_err)?;
+        let iter = stmt.query_map(params![repo_id], commit_from_row).map_err(sql_err)?;
+        let mut rows = Vec::new();
+        for row in iter {
+            rows.push(row.map_err(sql_err)?);
+        }
+        Ok(rows)
     }
 
     pub fn set_lane_display(&self, repo_id: &str, config: &LaneDisplayConfig) -> Result<()> {

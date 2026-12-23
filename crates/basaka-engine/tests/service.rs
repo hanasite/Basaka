@@ -260,7 +260,8 @@ async fn lock_file_contention_returns_git_busy() {
     let service = RepoService::open(repo.path()).await.unwrap();
     let lock_path = service.lock_file_path();
     std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
-    std::fs::write(&lock_path, "99999").unwrap();
+    let live_pid = std::process::id();
+    std::fs::write(&lock_path, format!("{live_pid}\n1700000000\n")).unwrap();
 
     let err = service.scan_now(ScanTrigger::Manual).await.unwrap_err();
     assert_eq!(err.code(), "GIT_BUSY");
@@ -279,6 +280,29 @@ async fn lock_file_contention_returns_git_busy() {
     service.scan_now(ScanTrigger::Manual).await.unwrap();
     // The transient lock file is cleaned up after a successful operation.
     assert!(!lock_path.exists());
+}
+
+#[tokio::test]
+async fn stale_lock_from_dead_pid_is_recovered() {
+    let repo = TestRepo::with_initial_commit();
+    let service = RepoService::open(repo.path()).await.unwrap();
+    let lock_path = service.lock_file_path();
+    std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+    // u32::MAX is never a valid live pid on the test platforms.
+    std::fs::write(&lock_path, format!("{}\n1700000000\n", u32::MAX)).unwrap();
+
+    let report = service.scan_now(ScanTrigger::Manual).await.unwrap();
+    assert_eq!(report.changed_count, 0);
+    assert!(!lock_path.exists(), "stale lock removed and guard cleaned up");
+
+    // Explicit recovery helper reports false for a live owner, true for dead.
+    std::fs::write(&lock_path, format!("{}\n1700000000\n", u32::MAX)).unwrap();
+    assert!(service.recover_stale_lock().unwrap());
+    assert!(!lock_path.exists());
+    std::fs::write(&lock_path, format!("{}\n1700000000\n", std::process::id())).unwrap();
+    assert!(!service.recover_stale_lock().unwrap());
+    assert!(lock_path.exists());
+    std::fs::remove_file(&lock_path).unwrap();
 }
 
 #[tokio::test]
@@ -352,17 +376,48 @@ async fn watcher_triggers_scan_on_worktree_change() {
 }
 
 #[tokio::test]
+async fn watcher_sees_index_files_and_repos_under_target_dist_ancestors() {
+    let repo = TestRepo::with_initial_commit_nested("dist/target/repo");
+    let service = RepoService::open(repo.path()).await.unwrap();
+    let _watcher =
+        basaka_engine::start_watcher_with_debounce(&service, Duration::from_millis(100)).unwrap();
+
+    repo.write_file("index.js", "console.log(1)\n");
+    repo.write_file("src/index.html", "<p>hi</p>\n");
+    let found = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let latest = service.store().latest_seq().unwrap();
+            let events = service.store().replay(1, latest).unwrap();
+            let saw_watcher = events.iter().any(|e| {
+                matches!(
+                    &e.payload,
+                    EventPayload::RepoScanCompleted(p) if p.trigger == ScanTrigger::Watcher
+                )
+            });
+            let row = &service.store().worktrees(service.repo_id()).unwrap()[0];
+            if saw_watcher && row.untracked >= 2 {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(found);
+}
+
+#[tokio::test]
 async fn graph_page_returns_commits_and_emits_graph_loaded() {
     let repo = TestRepo::with_initial_commit();
     repo.commit_file("second.txt", "2\n", "second");
     let service = RepoService::open(repo.path()).await.unwrap();
 
-    let page = service.graph_page(None, 10, 0).unwrap();
+    let page = service.graph_page(None, 10, 0).await.unwrap();
     assert_eq!(page.len(), 2);
     assert_eq!(page[0].subject, "second");
     assert_eq!(page[1].subject, "initial");
 
-    let paged = service.graph_page(None, 1, 0).unwrap();
+    let paged = service.graph_page(None, 1, 0).await.unwrap();
     assert_eq!(paged.len(), 1);
 
     let events = service.store().replay(1, service.store().latest_seq().unwrap()).unwrap();
@@ -400,11 +455,92 @@ async fn projection_rebuild_matches_service_incremental_state() {
     service.scan_now(ScanTrigger::Manual).await.unwrap();
 
     let before = service.store().resync(None).unwrap();
+    let commits_before = service.store().commits(service.repo_id()).unwrap();
     let applied = service.store().rebuild().unwrap();
     assert_eq!(applied, before.latest_seq as usize);
     let after = service.store().resync(None).unwrap();
     assert_eq!(before, after);
+    assert_eq!(
+        commits_before,
+        service.store().commits(service.repo_id()).unwrap()
+    );
     assert_eq!(after.worktrees.len(), 2);
     assert_eq!(after.refs.len(), 2);
     assert!(after.worktrees.iter().any(|w| w.dirty));
+}
+
+#[tokio::test]
+async fn external_checkout_updates_branch_checked_out() {
+    let repo = TestRepo::with_initial_commit();
+    let service = RepoService::open(repo.path()).await.unwrap();
+    let wid = service.store().worktrees(service.repo_id()).unwrap()[0].id.clone();
+    assert_eq!(
+        service.store().worktrees(service.repo_id()).unwrap()[0]
+            .branch_checked_out
+            .as_deref(),
+        Some("refs/heads/main")
+    );
+
+    repo.git_ok(&["checkout", "-q", "-b", "feat"]);
+    service.scan_now(ScanTrigger::Manual).await.unwrap();
+    let row = service.store().worktrees(service.repo_id()).unwrap()[0].clone();
+    assert_eq!(row.id, wid);
+    assert_eq!(row.branch_checked_out.as_deref(), Some("refs/heads/feat"));
+    assert_eq!(
+        service
+            .store()
+            .resync(Some(service.repo_id()))
+            .unwrap()
+            .worktrees[0]
+            .branch_checked_out
+            .as_deref(),
+        Some("refs/heads/feat")
+    );
+
+    repo.git_ok(&["checkout", "-q", "main"]);
+    service.scan_now(ScanTrigger::Manual).await.unwrap();
+    let row = service.store().worktrees(service.repo_id()).unwrap()[0].clone();
+    assert_eq!(row.branch_checked_out.as_deref(), Some("refs/heads/main"));
+
+    repo.git_ok(&["checkout", "-q", "--detach", "HEAD"]);
+    service.scan_now(ScanTrigger::Manual).await.unwrap();
+    let row = service.store().worktrees(service.repo_id()).unwrap()[0].clone();
+    assert_eq!(row.branch_checked_out, None);
+
+    let before = service.store().resync(None).unwrap();
+    service.store().rebuild().unwrap();
+    assert_eq!(before, service.store().resync(None).unwrap());
+}
+
+#[tokio::test]
+async fn checkout_back_and_forth_does_not_reemit_known_commits() {
+    let repo = TestRepo::with_initial_commit();
+    let first = repo.head_oid();
+    let service = RepoService::open(repo.path()).await.unwrap();
+
+    // Branch feat stays at the first commit; main advances.
+    repo.git_ok(&["branch", "feat", &first]);
+    let second = repo.commit_file("main.txt", "m\n", "main commit");
+    service.scan_now(ScanTrigger::Manual).await.unwrap();
+    let commit_created = |service: &RepoService, oid: &str| -> usize {
+        service
+            .store()
+            .replay(1, service.store().latest_seq().unwrap())
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(&e.payload, EventPayload::CommitCreated(p) if p.oid == oid))
+            .count()
+    };
+    assert_eq!(commit_created(&service, &second), 1);
+
+    repo.git_ok(&["checkout", "-q", "feat"]);
+    service.scan_now(ScanTrigger::Manual).await.unwrap();
+    repo.git_ok(&["checkout", "-q", "main"]);
+    let report = service.scan_now(ScanTrigger::Manual).await.unwrap();
+    assert_eq!(commit_created(&service, &second), 1);
+    let types = payload_types(&report.events);
+    assert!(types.contains(&"worktree.head_changed"));
+    assert!(!types.contains(&"commit.created"));
+
+    assert_eq!(service.store().commits(service.repo_id()).unwrap().len(), 1);
 }

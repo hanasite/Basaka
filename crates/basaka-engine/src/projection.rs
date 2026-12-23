@@ -19,7 +19,7 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
 /// Bump when projection table shapes change; `EventStore::open` rebuilds.
-pub const PROJECTION_VERSION: &str = "1";
+pub const PROJECTION_VERSION: &str = "2";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoRow {
@@ -53,6 +53,17 @@ pub struct RefRow {
     pub name: RefName,
     pub kind: RefKind,
     pub target_oid: Sha,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitRow {
+    pub oid: Sha,
+    pub repo_id: RepoId,
+    pub parents: Vec<Sha>,
+    pub author_ts: i64,
+    pub committer_ts: i64,
+    pub subject: String,
+    pub refs: Vec<RefName>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,6 +105,15 @@ fn require_repo_id(env: &EventEnvelope) -> Result<&str> {
     env.repo_id
         .as_deref()
         .ok_or_else(|| BasakaError::Internal("repo-scoped event missing repo_id".into()))
+}
+
+/// Branch checked out in a worktree, derived from HEAD state.
+/// `Detached` and `Unborn` carry no checked-out branch in the projection.
+pub fn branch_from_head(head: &HeadState) -> Option<RefName> {
+    match head {
+        HeadState::Branch { ref_name, .. } => Some(ref_name.clone()),
+        HeadState::Detached { .. } | HeadState::Unborn { .. } => None,
+    }
 }
 
 /// Apply one event to the projection tables. Must run inside the same
@@ -187,9 +207,38 @@ pub fn apply(conn: &Connection, env: &EventEnvelope) -> Result<()> {
         }
         EventPayload::WorktreeHeadChanged(p) => {
             let head = serde_json::to_string(&p.head)?;
+            let branch = branch_from_head(&p.head);
             conn.execute(
-                "UPDATE worktrees SET head = ?1, updated_seq = ?2 WHERE id = ?3",
-                params![head, seq, p.worktree_id],
+                "UPDATE worktrees SET head = ?1, branch_checked_out = ?2, updated_seq = ?3 WHERE id = ?4",
+                params![head, branch, seq, p.worktree_id],
+            )
+            .map_err(sql_err)?;
+        }
+        EventPayload::CommitCreated(p) => {
+            let repo_id = require_repo_id(env)?;
+            let parents = serde_json::to_string(&p.parents)?;
+            let refs = serde_json::to_string(&p.refs)?;
+            conn.execute(
+                "INSERT INTO commits (oid, repo_id, parents, author_ts, committer_ts, subject, refs, updated_seq)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(oid) DO UPDATE SET
+                   repo_id = excluded.repo_id,
+                   parents = excluded.parents,
+                   author_ts = excluded.author_ts,
+                   committer_ts = excluded.committer_ts,
+                   subject = excluded.subject,
+                   refs = excluded.refs,
+                   updated_seq = excluded.updated_seq",
+                params![
+                    p.oid,
+                    repo_id,
+                    parents,
+                    p.author_ts,
+                    p.committer_ts,
+                    p.subject,
+                    refs,
+                    seq
+                ],
             )
             .map_err(sql_err)?;
         }
@@ -336,6 +385,7 @@ pub fn rebuild(conn: &mut Connection) -> Result<usize> {
     tx.execute("DELETE FROM worktrees", []).map_err(sql_err)?;
     tx.execute("DELETE FROM refs", []).map_err(sql_err)?;
     tx.execute("DELETE FROM merge_gates", []).map_err(sql_err)?;
+    tx.execute("DELETE FROM commits", []).map_err(sql_err)?;
     let raws = crate::store::load_all_raw(&tx)?;
     let mut count = 0usize;
     for raw in raws {
@@ -397,6 +447,26 @@ pub(crate) fn ref_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RefRow> 
         name: row.get(1)?,
         kind,
         target_oid: row.get(3)?,
+    })
+}
+
+pub(crate) fn commit_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CommitRow> {
+    let parents_raw: String = row.get(2)?;
+    let refs_raw: String = row.get(6)?;
+    let parents = serde_json::from_str::<Vec<String>>(&parents_raw).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    let refs = serde_json::from_str::<Vec<String>>(&refs_raw).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    Ok(CommitRow {
+        oid: row.get(0)?,
+        repo_id: row.get(1)?,
+        parents,
+        author_ts: row.get(3)?,
+        committer_ts: row.get(4)?,
+        subject: row.get(5)?,
+        refs,
     })
 }
 

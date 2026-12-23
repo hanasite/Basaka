@@ -1,4 +1,7 @@
 //! Per-repository service: periodic scans, diff-to-events, locked writes.
+//!
+//! Public methods are async; all git subprocesses, filesystem lock operations
+//! and SQLite calls run on the tokio blocking pool via `spawn_blocking`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -17,10 +20,11 @@ use basaka_core::worktree::{
 };
 use basaka_core::{BasakaError, Result};
 use basaka_git::GitRepo;
+use chrono::Utc;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 
-use crate::projection::{RefRow, WorktreeRow};
+use crate::projection::{branch_from_head, RefRow, WorktreeRow};
 use crate::store::{EventStore, NewEvent};
 
 /// Default periodic reconciliation interval (GIT_ENGINE_SPEC section 3).
@@ -61,6 +65,14 @@ fn shared_op_lock(repo_id: &str) -> Arc<AsyncMutex<()>> {
         .clone()
 }
 
+fn join_err(err: tokio::task::JoinError) -> BasakaError {
+    BasakaError::Internal(format!("blocking task failed: {err}"))
+}
+
+// ---------------------------------------------------------------------------
+// Advisory lock file with pid liveness-based stale recovery
+// ---------------------------------------------------------------------------
+
 /// Advisory lock file next to the store; removed on drop.
 struct FileLockGuard {
     path: PathBuf,
@@ -72,26 +84,39 @@ impl FileLockGuard {
         let dir = state_dir.join("locks");
         std::fs::create_dir_all(&dir)?;
         let path = dir.join(format!("{repo_id}.lock"));
-        // [pending verification] stale lock files left by a crashed process
-        // are reported as GitBusy rather than probed for pid liveness.
-        let mut file = match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(file) => file,
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                return Err(BasakaError::GitBusy)
+        for attempt in 0..2 {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut file) => {
+                    use std::io::Write;
+                    let _ = write!(file, "{}", lock_contents(std::process::id()));
+                    let _ = file.flush();
+                    return Ok(FileLockGuard {
+                        path,
+                        file: Some(file),
+                    });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    // First conflict: recover only when the recorded owner is
+                    // gone. [pending verification] two engines racing on the
+                    // same stale lock can still delete each other's fresh
+                    // lock; single-instance constraint applies in v0.1.
+                    if attempt == 0 && lock_is_stale(&path) {
+                        match std::fs::remove_file(&path) {
+                            Ok(()) => continue,
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                            Err(_) => {}
+                        }
+                    }
+                    return Err(BasakaError::GitBusy);
+                }
+                Err(err) => return Err(BasakaError::Io(err)),
             }
-            Err(err) => return Err(BasakaError::Io(err)),
-        };
-        use std::io::Write;
-        let _ = write!(file, "{}", std::process::id());
-        let _ = file.flush();
-        Ok(FileLockGuard {
-            path,
-            file: Some(file),
-        })
+        }
+        Err(BasakaError::GitBusy)
     }
 }
 
@@ -102,20 +127,101 @@ impl Drop for FileLockGuard {
     }
 }
 
+fn lock_contents(pid: u32) -> String {
+    // Timestamp is recorded for diagnostics / future age-based recovery.
+    format!("{}\n{}\n", pid, Utc::now().timestamp())
+}
+
+fn parse_lock_pid(text: &str) -> Option<u32> {
+    text.lines().next().and_then(|line| line.trim().parse().ok())
+}
+
+fn lock_is_stale(path: &Path) -> bool {
+    match std::fs::read_to_string(path) {
+        Ok(text) => match parse_lock_pid(&text) {
+            Some(pid) => !pid_is_alive(pid),
+            None => true,
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+#[cfg(windows)]
+fn pid_is_alive(pid: u32) -> bool {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32)
+            -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+        fn GetLastError() -> u32;
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    if pid == 0 {
+        return false;
+    }
+    // [pending verification] OpenProcess succeeds for live pids; ERROR_ACCESS_DENIED
+    // means the process exists but is protected; other errors mean it is gone.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if !handle.is_null() {
+            CloseHandle(handle);
+            return true;
+        }
+        GetLastError() == ERROR_ACCESS_DENIED
+    }
+}
+
+#[cfg(unix)]
+fn pid_is_alive(pid: u32) -> bool {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const ESRCH: i32 = 3;
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    // SAFETY: signal 0 only checks existence/permission, sends nothing.
+    let rc = unsafe { kill(pid as i32, 0) };
+    if rc == 0 {
+        return true;
+    }
+    // [pending verification] EPERM means the process exists (other user);
+    // ESRCH means it does not. A zombie still answers 0 and reads as alive.
+    std::io::Error::last_os_error().raw_os_error() != Some(ESRCH)
+}
+
+#[cfg(not(any(windows, unix)))]
+fn pid_is_alive(_pid: u32) -> bool {
+    true
+}
+
 impl RepoService {
     /// Open the git repo at `path` with its store at
     /// `<common_dir>/.basaka/state.db`, emit `repo.opened` if needed and run
     /// an initial baseline scan.
     pub async fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let repo = basaka_git::open(path)?;
-        let state_dir = repo.common_dir().join(".basaka");
-        let store = EventStore::open(state_dir.join("state.db"))?;
+        let path = path.as_ref().to_path_buf();
+        let (repo, store, state_dir) =
+            tokio::task::spawn_blocking(move || -> Result<(GitRepo, EventStore, PathBuf)> {
+                let repo = basaka_git::open(&path)?;
+                let state_dir = repo.common_dir().join(".basaka");
+                let store = EventStore::open(state_dir.join("state.db"))?;
+                Ok((repo, store, state_dir))
+            })
+            .await
+            .map_err(join_err)??;
         Self::from_parts(repo, store, state_dir).await
     }
 
     /// Same as `open`, but sharing a caller-provided store.
     pub async fn open_with_store(path: impl AsRef<Path>, store: EventStore) -> Result<Self> {
-        let repo = basaka_git::open(path)?;
+        let path = path.as_ref().to_path_buf();
+        let repo = tokio::task::spawn_blocking(move || basaka_git::open(&path))
+            .await
+            .map_err(join_err)??;
         let state_dir = repo.common_dir().join(".basaka");
         Self::from_parts(repo, store, state_dir).await
     }
@@ -124,15 +230,18 @@ impl RepoService {
         let repo_id = repo.id().to_string();
         let service = RepoService {
             inner: Arc::new(Inner {
-                repo,
                 op_lock: shared_op_lock(&repo_id),
+                repo,
                 repo_id,
                 store,
                 state_dir,
             }),
         };
         let info = service.inner.repo.info().clone();
-        service.emit_repo_opened_if_needed(&info)?;
+        let worker = service.clone();
+        tokio::task::spawn_blocking(move || worker.emit_repo_opened_if_needed(&info))
+            .await
+            .map_err(join_err)??;
         service.scan_now(ScanTrigger::Manual).await?;
         Ok(service)
     }
@@ -162,6 +271,23 @@ impl RepoService {
             .state_dir
             .join("locks")
             .join(format!("{}.lock", self.inner.repo_id))
+    }
+
+    /// Remove the lock file if its recorded owner process is gone.
+    /// Returns `true` when a stale lock was removed.
+    pub fn recover_stale_lock(&self) -> Result<bool> {
+        let path = self.lock_file_path();
+        if !path.exists() {
+            return Ok(false);
+        }
+        if !lock_is_stale(&path) {
+            return Ok(false);
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(err) => Err(BasakaError::Io(err)),
+        }
     }
 
     fn emit_repo_opened_if_needed(&self, info: &RepositoryInfo) -> Result<()> {
@@ -196,9 +322,16 @@ impl RepoService {
 
     /// Rescan the repository, diff against the projection and append events.
     pub async fn scan_now(&self, trigger: ScanTrigger) -> Result<ScanReport> {
-        let _lock = self.inner.op_lock.lock().await;
-        let _file_lock = FileLockGuard::acquire(&self.inner.state_dir, &self.inner.repo_id)?;
-        self.scan_locked(trigger)
+        let service = self.clone();
+        let lock = self.inner.op_lock.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || {
+            let _lock = lock;
+            let _file_lock =
+                FileLockGuard::acquire(&service.inner.state_dir, &service.inner.repo_id)?;
+            service.scan_locked(trigger)
+        })
+        .await
+        .map_err(join_err)?
     }
 
     fn scan_locked(&self, trigger: ScanTrigger) -> Result<ScanReport> {
@@ -380,6 +513,7 @@ impl RepoService {
                         );
                         let mut row = prev;
                         row.head = wt.head.clone();
+                        row.branch_checked_out = branch_from_head(&wt.head);
                         local_wts.insert(wt.id.clone(), row);
                     }
                 }
@@ -441,12 +575,20 @@ impl RepoService {
             );
         }
 
-        // New commits reachable from moved tips. Brand-new refs (old_oid ==
+        // New commits reachable from moved tips, filtered against commits
+        // already recorded in the `commits` projection so a checkout back and
+        // forth does not re-emit known commits. Brand-new refs (old_oid ==
         // None) only record the tip commit via graph loading rather than a
         // commit.created burst; [pending verification] revisit if first-clone
         // history should be event-sourced. A worktree moving off an unborn
         // HEAD records its first commit.
-        let mut seen_commits: HashSet<String> = HashSet::new();
+        let mut known_commits: HashSet<String> = self
+            .inner
+            .store
+            .commits(&repo_id)?
+            .into_iter()
+            .map(|row| row.oid)
+            .collect();
         let mut commit_batches: Vec<(String, HashSet<String>, usize)> = commit_ranges
             .into_iter()
             .map(|(old_oid, new_oid)| {
@@ -458,14 +600,13 @@ impl RepoService {
             commit_batches.push((tip, HashSet::new(), 1));
         }
         for (new_oid, known, limit) in commit_batches {
-            let commits = self
+            let mut commits = self
                 .inner
                 .repo
                 .graph_incremental(&[new_oid], &known, limit)?;
-            let mut commits = commits;
             commits.reverse();
             for commit in commits {
-                if !seen_commits.insert(commit.oid.clone()) {
+                if !known_commits.insert(commit.oid.clone()) {
                     continue;
                 }
                 events.push(
@@ -561,30 +702,61 @@ impl RepoService {
         path: &Path,
         spec: WorktreeCreateSpec,
     ) -> Result<WorktreeInfo> {
-        let _lock = self.inner.op_lock.lock().await;
-        let _file_lock = FileLockGuard::acquire(&self.inner.state_dir, &self.inner.repo_id)?;
-        self.verify_snapshot_locked()?;
-        let created = self.inner.repo.worktree_create(path, spec)?;
-        // Post-scan runs while the lock is held so no other engine write can
-        // interleave between the git command and its event.
-        self.scan_locked(ScanTrigger::AfterWrite)?;
-        Ok(created)
+        let service = self.clone();
+        let path = path.to_path_buf();
+        let lock = self.inner.op_lock.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || {
+            let _lock = lock;
+            let _file_lock =
+                FileLockGuard::acquire(&service.inner.state_dir, &service.inner.repo_id)?;
+            service.verify_snapshot_locked()?;
+            let created = service.inner.repo.worktree_create(&path, spec)?;
+            // Post-scan runs while the lock is held so no other engine write
+            // can interleave between the git command and its event.
+            service.scan_locked(ScanTrigger::AfterWrite)?;
+            Ok(created)
+        })
+        .await
+        .map_err(join_err)?
     }
 
     /// Remove a worktree under the operation lock, then rescan and emit.
     pub async fn worktree_remove(&self, path: &Path, force: bool) -> Result<()> {
-        let _lock = self.inner.op_lock.lock().await;
-        let _file_lock = FileLockGuard::acquire(&self.inner.state_dir, &self.inner.repo_id)?;
-        self.verify_snapshot_locked()?;
-        self.inner.repo.worktree_remove(path, force)?;
-        self.scan_locked(ScanTrigger::AfterWrite)?;
-        Ok(())
+        let service = self.clone();
+        let path = path.to_path_buf();
+        let lock = self.inner.op_lock.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || {
+            let _lock = lock;
+            let _file_lock =
+                FileLockGuard::acquire(&service.inner.state_dir, &service.inner.repo_id)?;
+            service.verify_snapshot_locked()?;
+            service.inner.repo.worktree_remove(&path, force)?;
+            service.scan_locked(ScanTrigger::AfterWrite)?;
+            Ok(())
+        })
+        .await
+        .map_err(join_err)?
     }
 
     /// Page of commits for the graph view, defaulting to all tips. Emits
     /// `graph.loaded`; `new_commit_count` is the page size
     /// [pending verification] until the graph cache tracks known commits.
-    pub fn graph_page(
+    pub async fn graph_page(
+        &self,
+        tips: Option<&[String]>,
+        limit: usize,
+        skip: usize,
+    ) -> Result<Vec<CommitInfo>> {
+        let service = self.clone();
+        let tips = tips.map(|list| list.to_vec());
+        tokio::task::spawn_blocking(move || {
+            service.graph_page_blocking(tips.as_deref(), limit, skip)
+        })
+        .await
+        .map_err(join_err)?
+    }
+
+    fn graph_page_blocking(
         &self,
         tips: Option<&[String]>,
         limit: usize,

@@ -53,17 +53,38 @@ impl TestRepo {
         let repo = temp.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         let fixture = TestRepo { temp, repo };
-        fixture.git_ok(&["init", "-q", "-b", "main"]);
-        fixture.git_ok(&["config", "user.name", "Basaka Test"]);
-        fixture.git_ok(&["config", "user.email", "test@example.com"]);
-        fixture.git_ok(&["config", "core.autocrlf", "false"]);
-        fixture.git_ok(&["config", "commit.gpgsign", "false"]);
-        fixture.git_ok(&["config", "tag.gpgsign", "false"]);
+        fixture.init_and_configure();
         fixture
+    }
+
+    /// Repository at `<temp>/<rel>`; lets tests place the repo under paths
+    /// containing components such as `target` or `dist`.
+    pub fn new_nested(rel: &str) -> Self {
+        let temp = TempDir::new();
+        let repo = temp.join(rel);
+        std::fs::create_dir_all(&repo).unwrap();
+        let fixture = TestRepo { temp, repo };
+        fixture.init_and_configure();
+        fixture
+    }
+
+    fn init_and_configure(&self) {
+        self.git_ok(&["init", "-q", "-b", "main"]);
+        self.git_ok(&["config", "user.name", "Basaka Test"]);
+        self.git_ok(&["config", "user.email", "test@example.com"]);
+        self.git_ok(&["config", "core.autocrlf", "false"]);
+        self.git_ok(&["config", "commit.gpgsign", "false"]);
+        self.git_ok(&["config", "tag.gpgsign", "false"]);
     }
 
     pub fn with_initial_commit() -> Self {
         let fixture = Self::new();
+        fixture.commit_file("README.md", "hello\n", "initial");
+        fixture
+    }
+
+    pub fn with_initial_commit_nested(rel: &str) -> Self {
+        let fixture = Self::new_nested(rel);
         fixture.commit_file("README.md", "hello\n", "initial");
         fixture
     }
