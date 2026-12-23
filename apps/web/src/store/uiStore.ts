@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import type { AttachResult } from '../engine/types';
 import type { ConnectionState, RunOutputChunk } from '../bridge/types';
+import { DEFAULT_VIEWPORT, type Viewport } from '../canvas/viewport';
 
 export type SidebarTab = 'commit' | 'worktrees' | 'conversations' | 'lanes';
 
@@ -16,6 +17,7 @@ export interface UiState {
   lastError: string | null;
   resyncCount: number;
   terminalEvent: number;
+  viewport: Viewport;
 
   setConnection(connection: ConnectionState): void;
   selectWorktree(worktreeId: string | null): void;
@@ -23,6 +25,7 @@ export interface UiState {
   setLastError(error: string | null): void;
   incrementResyncCount(): void;
   bumpTerminalEvent(): void;
+  setViewport(viewport: Viewport): void;
 }
 
 const initialState = {
@@ -32,6 +35,7 @@ const initialState = {
   lastError: null as string | null,
   resyncCount: 0,
   terminalEvent: 0,
+  viewport: DEFAULT_VIEWPORT,
 };
 
 export const useUiStore = create<UiState>()((set) => ({
@@ -42,6 +46,7 @@ export const useUiStore = create<UiState>()((set) => ({
   setLastError: (lastError) => set({ lastError }),
   incrementResyncCount: () => set((state) => ({ resyncCount: state.resyncCount + 1 })),
   bumpTerminalEvent: () => set((state) => ({ terminalEvent: state.terminalEvent + 1 })),
+  setViewport: (viewport) => set({ viewport }),
 }));
 
 export function resetUiStore(): void {
