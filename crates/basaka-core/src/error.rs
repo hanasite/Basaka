@@ -23,6 +23,8 @@ pub enum BasakaError {
     WorktreePathExists,
     #[error("branch is already checked out")]
     BranchCheckedOut,
+    #[error("repository has no commits yet")]
+    UnbornRepository,
     #[error("ref compare-and-swap failed")]
     RefCasFailed,
     #[error("merge conflict")]
@@ -53,6 +55,7 @@ impl BasakaError {
             BasakaError::WorktreeDirty => "WORKTREE_DIRTY",
             BasakaError::WorktreePathExists => "WORKTREE_PATH_EXISTS",
             BasakaError::BranchCheckedOut => "BRANCH_CHECKED_OUT",
+            BasakaError::UnbornRepository => "UNBORN_REPOSITORY",
             BasakaError::RefCasFailed => "REF_CAS_FAILED",
             BasakaError::MergeConflict => "MERGE_CONFLICT",
             BasakaError::CommandFailed { .. } => "COMMAND_FAILED",
@@ -88,6 +91,7 @@ mod tests {
             "WORKTREE_PATH_EXISTS"
         );
         assert_eq!(BasakaError::BranchCheckedOut.code(), "BRANCH_CHECKED_OUT");
+        assert_eq!(BasakaError::UnbornRepository.code(), "UNBORN_REPOSITORY");
         assert_eq!(BasakaError::RefCasFailed.code(), "REF_CAS_FAILED");
         assert_eq!(BasakaError::MergeConflict.code(), "MERGE_CONFLICT");
         assert_eq!(

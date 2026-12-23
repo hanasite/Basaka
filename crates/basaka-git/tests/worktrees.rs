@@ -410,3 +410,91 @@ fn worktree_ids_are_stable_across_scans() {
         assert!(wt.id.starts_with("w_"));
     }
 }
+
+#[test]
+fn worktree_create_rejected_in_unborn_repo() {
+    let t = TestRepo::new();
+    let repo = open(t.path()).unwrap();
+    assert!(repo.info().is_unborn);
+
+    let err = repo
+        .worktree_create(&t.sibling("wt-unborn-new"), new_branch("feat", None))
+        .expect_err("new-branch worktree must be rejected on unborn repo");
+    assert_eq!(err.code(), "UNBORN_REPOSITORY");
+    assert!(!t.sibling("wt-unborn-new").exists());
+
+    let err = repo
+        .worktree_create(&t.sibling("wt-unborn-detached"), detached(None))
+        .expect_err("detached worktree must be rejected on unborn repo");
+    assert_eq!(err.code(), "UNBORN_REPOSITORY");
+    assert!(!t.sibling("wt-unborn-detached").exists());
+
+    let err = repo
+        .worktree_create(&t.sibling("wt-unborn-existing"), existing_branch("main"))
+        .expect_err("existing-branch worktree must be rejected on unborn repo");
+    assert_eq!(err.code(), "UNBORN_REPOSITORY");
+}
+
+#[test]
+fn worktree_create_rejected_when_head_becomes_unborn_after_open() {
+    let t = TestRepo::new();
+    t.commit_file("a.txt", "hello\n", "init");
+    let repo = open(t.path()).unwrap();
+    assert!(!repo.info().is_unborn);
+
+    // External change: point HEAD at a branch ref that does not exist yet.
+    TestRepo::git_ok_in(t.path(), &["symbolic-ref", "HEAD", "refs/heads/fresh"]);
+    assert!(
+        open(t.path()).unwrap().info().is_unborn,
+        "fresh HEAD must be unborn"
+    );
+
+    // The snapshot from the original open is stale; create must re-check.
+    let err = repo
+        .worktree_create(&t.sibling("wt-stale-unborn"), new_branch("feat", None))
+        .expect_err("stale open snapshot must not allow creation");
+    assert_eq!(err.code(), "UNBORN_REPOSITORY");
+    assert!(!t.sibling("wt-stale-unborn").exists());
+}
+
+#[test]
+fn list_worktrees_propagates_status_error_for_corrupt_worktree() {
+    let t = TestRepo::new();
+    t.commit_file("a.txt", "hello\n", "init");
+    let repo = open(t.path()).unwrap();
+    let wt_path = t.sibling("wt-corrupt");
+    let created = repo
+        .worktree_create(&wt_path, new_branch("corrupt", None))
+        .unwrap();
+    assert!(!created.working_state.dirty);
+
+    // A live worktree with a corrupt .git pointer must not be reported clean.
+    std::fs::write(wt_path.join(".git"), "this is not a gitdir file\n").unwrap();
+    let err = repo
+        .list_worktrees()
+        .expect_err("corrupt worktree .git must fail the scan");
+    assert_eq!(err.code(), "COMMAND_FAILED");
+    let scan_err = repo
+        .scan()
+        .expect_err("scan must propagate corrupt worktree status error");
+    assert_eq!(scan_err.code(), "COMMAND_FAILED");
+
+    // Removing the pointer entirely makes git mark the entry prunable
+    // ("gitdir file points to non-existent location"); that is the one
+    // fallback path and it must still be reported as prunable.
+    std::fs::remove_file(wt_path.join(".git")).unwrap();
+    let worktrees = repo
+        .list_worktrees()
+        .expect("git-prunable worktree falls back to porcelain metadata");
+    let gone = worktrees
+        .iter()
+        .find(|w| same_path(&w.path, &wt_path))
+        .expect("prunable worktree still listed");
+    assert!(gone.prunable);
+    assert!(!gone.locked);
+    assert_eq!(
+        gone.branch_checked_out.as_deref(),
+        Some("refs/heads/corrupt")
+    );
+    assert!(!gone.working_state.dirty);
+}

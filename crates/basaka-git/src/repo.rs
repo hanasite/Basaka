@@ -92,11 +92,22 @@ impl GitRepo {
                 &self.info.common_dir,
             );
 
-            // Prefer the worktree's own status output; fall back to the
-            // porcelain entry when the directory is gone (prunable) or
-            // races with removal.
+            // Prefer the worktree's own status output. Only missing/prunable
+            // worktrees (or a removal race where the directory vanished
+            // mid-scan) fall back to porcelain metadata; a live worktree whose
+            // status cannot be read must surface the error rather than look
+            // clean.
             let status = if abs_path.is_dir() {
-                fetch_worktree_status(&abs_path).ok()
+                match fetch_worktree_status(&abs_path) {
+                    Ok(status) => Some(status),
+                    Err(err) => {
+                        if block.prunable || !abs_path.is_dir() {
+                            None
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                }
             } else {
                 None
             };
@@ -144,6 +155,13 @@ impl GitRepo {
     /// `spec.start_ref` is ignored for [`WorktreeBranch::Existing`] because the
     /// branch itself determines the starting commit.
     pub fn worktree_create(&self, path: &Path, spec: WorktreeCreateSpec) -> Result<WorktreeInfo> {
+        // PLATFORM_COMPAT section 8: an unborn repository (no commits yet)
+        // must not create worktrees. Re-read HEAD instead of trusting the
+        // snapshot taken at open time.
+        if head_is_unborn(&self.cmd())? {
+            return Err(BasakaError::UnbornRepository);
+        }
+
         let abs_path = absolutize(path);
         if abs_path.exists() {
             if !abs_path.is_dir() {
