@@ -1,0 +1,157 @@
+//! Thin wrapper around the `git` executable.
+//!
+//! Every invocation uses an argv array (never a shell) and a fixed environment
+//! so output stays parseable and git never prompts interactively.
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use basaka_core::{BasakaError, Result};
+
+/// Result of one git invocation. `stdout` stays raw bytes for `-z`/NUL parsers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CmdOutput {
+    pub code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: String,
+}
+
+impl CmdOutput {
+    /// Lossy UTF-8 view of `stdout`, for line-oriented plumbing output.
+    pub fn stdout_lossy(&self) -> String {
+        String::from_utf8_lossy(&self.stdout).into_owned()
+    }
+}
+
+/// Git command runner bound to one working directory.
+#[derive(Debug, Clone)]
+pub struct GitCmd {
+    cwd: PathBuf,
+    timeout: Option<Duration>,
+}
+
+impl GitCmd {
+    pub fn new(cwd: impl Into<PathBuf>) -> Self {
+        Self {
+            cwd: cwd.into(),
+            timeout: None,
+        }
+    }
+
+    /// Run with a wall-clock limit; expiry kills the process and returns
+    /// [`BasakaError::Timeout`].
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
+    pub fn cwd(&self) -> &Path {
+        &self.cwd
+    }
+
+    /// Run `git <args>` and return the exit code and captured output.
+    pub fn run(&self, args: &[&str]) -> Result<CmdOutput> {
+        if !self.cwd.is_dir() {
+            return Err(BasakaError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("git cwd does not exist: {}", self.cwd.display()),
+            )));
+        }
+
+        let mut command = Command::new("git");
+        command
+            .args(args)
+            .current_dir(&self.cwd)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("LC_ALL", "C")
+            .env("LANG", "C")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = command.spawn().map_err(map_spawn_error)?;
+
+        match self.timeout {
+            None => {
+                let output = child.wait_with_output().map_err(BasakaError::Io)?;
+                Ok(CmdOutput {
+                    code: output.status.code().unwrap_or(-1),
+                    stdout: output.stdout,
+                    stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+                })
+            }
+            Some(timeout) => self.run_with_timeout(&mut child, timeout),
+        }
+    }
+
+    /// Like [`GitCmd::run`], but maps a non-zero exit to
+    /// [`BasakaError::CommandFailed`].
+    pub fn run_checked(&self, args: &[&str]) -> Result<CmdOutput> {
+        let out = self.run(args)?;
+        if out.code != 0 {
+            return Err(BasakaError::CommandFailed {
+                code: out.code,
+                stderr: out.stderr.trim().to_string(),
+            });
+        }
+        Ok(out)
+    }
+
+    fn run_with_timeout(
+        &self,
+        child: &mut std::process::Child,
+        timeout: Duration,
+    ) -> Result<CmdOutput> {
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let stdout_reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = stdout_pipe {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let stderr_reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = stderr_pipe {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        });
+
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            match child.try_wait().map_err(BasakaError::Io)? {
+                Some(status) => break status,
+                None => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        // Reader threads are detached: a killed git may leave a
+                        // grandchild holding the pipe open; they finish on close.
+                        return Err(BasakaError::Timeout);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        };
+
+        let stdout = stdout_reader.join().unwrap_or_default();
+        let stderr = stderr_reader.join().unwrap_or_default();
+        Ok(CmdOutput {
+            code: status.code().unwrap_or(-1),
+            stdout,
+            stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        })
+    }
+}
+
+fn map_spawn_error(err: std::io::Error) -> BasakaError {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        BasakaError::GitNotFound
+    } else {
+        BasakaError::Io(err)
+    }
+}
