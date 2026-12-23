@@ -19,7 +19,7 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
 /// Bump when projection table shapes change; `EventStore::open` rebuilds.
-pub const PROJECTION_VERSION: &str = "2";
+pub const PROJECTION_VERSION: &str = "3";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoRow {
@@ -279,18 +279,34 @@ pub fn apply(conn: &Connection, env: &EventEnvelope) -> Result<()> {
             )
             .map_err(sql_err)?;
         }
+        EventPayload::MergeGatePreflighted(p) => {
+            conn.execute(
+                "UPDATE merge_gates SET approved_by = NULL, failure_code = NULL, failure_message = NULL, updated_seq = ?1 WHERE id = ?2",
+                params![seq, p.gate_id],
+            )
+            .map_err(sql_err)?;
+        }
         EventPayload::MergeGateConflict(p) => {
-            set_gate_state(conn, seq, &p.gate_id, MergeGateState::Conflict)?;
+            set_gate_state_cleared(conn, seq, &p.gate_id, MergeGateState::Conflict)?;
         }
         EventPayload::MergeGateStale(p) => {
-            set_gate_state(conn, seq, &p.gate_id, MergeGateState::Stale)?;
+            set_gate_state_cleared(conn, seq, &p.gate_id, MergeGateState::Stale)?;
         }
         EventPayload::MergeGateReady(p) => {
-            set_gate_state(conn, seq, &p.gate_id, MergeGateState::Ready)?;
+            conn.execute(
+                "UPDATE merge_gates SET state = ?1, approved_by = NULL, failure_code = ?2, failure_message = NULL, updated_seq = ?3 WHERE id = ?4",
+                params![
+                    enum_str(&MergeGateState::Ready)?,
+                    p.failure_code,
+                    seq,
+                    p.gate_id
+                ],
+            )
+            .map_err(sql_err)?;
         }
         EventPayload::MergeGateApproved(p) => {
             conn.execute(
-                "UPDATE merge_gates SET state = ?1, approved_by = ?2, updated_seq = ?3 WHERE id = ?4",
+                "UPDATE merge_gates SET state = ?1, approved_by = ?2, failure_code = NULL, failure_message = NULL, updated_seq = ?3 WHERE id = ?4",
                 params![
                     enum_str(&MergeGateState::Approved)?,
                     p.approved_by,
@@ -320,10 +336,10 @@ pub fn apply(conn: &Connection, env: &EventEnvelope) -> Result<()> {
             .map_err(sql_err)?;
         }
         EventPayload::MergeGateCancelled(p) => {
-            set_gate_state(conn, seq, &p.gate_id, MergeGateState::Cancelled)?;
+            set_gate_state_cleared(conn, seq, &p.gate_id, MergeGateState::Cancelled)?;
         }
         EventPayload::MergeGateRejected(p) => {
-            set_gate_state(conn, seq, &p.gate_id, MergeGateState::Rejected)?;
+            set_gate_state_cleared(conn, seq, &p.gate_id, MergeGateState::Rejected)?;
         }
         EventPayload::MergeGateRecovered(p) => {
             apply_gate_recovered(conn, seq, p)?;
@@ -349,9 +365,24 @@ fn set_gate_state(
     Ok(())
 }
 
+/// State change that invalidates any previous approval/failure note.
+fn set_gate_state_cleared(
+    conn: &Connection,
+    seq: i64,
+    gate_id: &str,
+    state: MergeGateState,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE merge_gates SET state = ?1, approved_by = NULL, failure_code = NULL, failure_message = NULL, updated_seq = ?2 WHERE id = ?3",
+        params![enum_str(&state)?, seq, gate_id],
+    )
+    .map_err(sql_err)?;
+    Ok(())
+}
+
 fn apply_gate_merged(conn: &Connection, seq: i64, p: &MergeGateMergedPayload) -> Result<()> {
     conn.execute(
-        "UPDATE merge_gates SET state = ?1, result_oid = ?2, updated_seq = ?3 WHERE id = ?4",
+        "UPDATE merge_gates SET state = ?1, result_oid = ?2, failure_code = NULL, failure_message = NULL, updated_seq = ?3 WHERE id = ?4",
         params![
             enum_str(&MergeGateState::Merged)?,
             p.result_oid,

@@ -100,9 +100,9 @@
 | `merge_gate.preflighted` | `{gate_id, clean, conflicts: [{path}], snapshot_digest}` |
 | `merge_gate.conflict` | `{gate_id, files: [...]}` |
 | `merge_gate.stale` | `{gate_id, reasons: [...]}` |
-| `merge_gate.ready` | `{gate_id}` |
+| `merge_gate.ready` | `{gate_id, failure_code?}` |
 | `merge_gate.approved` | `{gate_id, approved_by}` |
-| `merge_gate.merging` | `{gate_id, intent: {target_ref, old_oid, expected_new_oid, worktree_id?, strategy}}` |
+| `merge_gate.merging` | `{gate_id, intent: {target_ref, old_oid, source_oid?, tree_oid?, expected_parents?, worktree_id?, strategy}}` |
 | `merge_gate.merged` | `{gate_id, result_oid, mode: "worktree_merge"|"cas_ref_update"}` |
 | `merge_gate.failed` | `{gate_id, error_code, message}` |
 | `merge_gate.cancelled` | `{gate_id}` |

@@ -337,6 +337,10 @@ pub struct MergeGateStalePayload {
 #[serde(rename_all = "snake_case")]
 pub struct MergeGateReadyPayload {
     pub gate_id: MergeGateId,
+    /// Set when the gate returned to Ready because a merge attempt was
+    /// rejected for an environmental reason (for example `WORKTREE_DIRTY`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_code: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -347,12 +351,22 @@ pub struct MergeGateApprovedPayload {
 }
 
 /// Expected outcome of a merge execution, persisted with `merge_gate.merging`.
+///
+/// Rather than predicting a new commit oid, the intent records the target's
+/// old tip, the source tip, the merged tree and expected parents so recovery
+/// can validate the actual target tip structurally. `expected_parents` is
+/// empty for fast-forward merges (the tip must equal `source_oid`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct MergeIntent {
     pub target_ref: RefName,
     pub old_oid: Sha,
-    pub expected_new_oid: Sha,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_oid: Option<Sha>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree_oid: Option<Sha>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expected_parents: Vec<Sha>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_id: Option<WorktreeId>,
     pub strategy: MergeStrategy,
@@ -768,6 +782,7 @@ mod tests {
             }),
             EventPayload::MergeGateReady(MergeGateReadyPayload {
                 gate_id: "g1".into(),
+                failure_code: None,
             }),
             EventPayload::MergeGateApproved(MergeGateApprovedPayload {
                 gate_id: "g1".into(),
@@ -778,7 +793,9 @@ mod tests {
                 intent: MergeIntent {
                     target_ref: "refs/heads/main".into(),
                     old_oid: "2222222".into(),
-                    expected_new_oid: "5555555".into(),
+                    source_oid: Some("3333333".into()),
+                    tree_oid: Some("4444444".into()),
+                    expected_parents: vec!["2222222".into(), "3333333".into()],
                     worktree_id: Some("w_main".into()),
                     strategy: MergeStrategy::MergeCommit,
                 },
@@ -867,6 +884,7 @@ mod tests {
     fn envelope_optional_fields_serialize_null() {
         let env = envelope(EventPayload::MergeGateReady(MergeGateReadyPayload {
             gate_id: "g1".into(),
+            failure_code: None,
         }));
         let value = serde_json::to_value(&env).unwrap();
         assert_eq!(value["source_event_id"], serde_json::Value::Null);
@@ -916,10 +934,33 @@ mod tests {
     }
 
     #[test]
+    fn merge_gate_ready_omits_or_serializes_failure_code() {
+        let env = envelope(EventPayload::MergeGateReady(MergeGateReadyPayload {
+            gate_id: "g1".into(),
+            failure_code: Some("WORKTREE_DIRTY".into()),
+        }));
+        let value = serde_json::to_value(&env).unwrap();
+        assert_eq!(
+            value["payload"],
+            serde_json::json!({"gate_id": "g1", "failure_code": "WORKTREE_DIRTY"})
+        );
+        let back: EventEnvelope = serde_json::from_value(value).unwrap();
+        assert_eq!(back, env);
+
+        let env = envelope(EventPayload::MergeGateReady(MergeGateReadyPayload {
+            gate_id: "g1".into(),
+            failure_code: None,
+        }));
+        let value = serde_json::to_value(&env).unwrap();
+        assert_eq!(value["payload"], serde_json::json!({"gate_id": "g1"}));
+    }
+
+    #[test]
     fn unknown_event_type_fails_to_deserialize_cleanly() {
         let mut value = serde_json::to_value(envelope(EventPayload::MergeGateReady(
             MergeGateReadyPayload {
                 gate_id: "g1".into(),
+                failure_code: None,
             },
         )))
         .unwrap();

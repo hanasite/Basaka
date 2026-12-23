@@ -20,8 +20,8 @@ pub use diff::{diff_branch, diff_worktree, DiffLine, DiffLineKind, DiffScope, Fi
 pub use hash::{fnv1a_64, repo_id_for, worktree_id_for};
 pub use merge::{preflight, snapshot_digest};
 pub use merge_exec::{
-    commit_tree, current_ref_oid, git_commit, git_merge_ff_only, git_merge_no_ff,
-    git_merge_squash, merge_in_progress, update_ref_cas,
+    commit_shape, commit_tree, current_ref_oid, git_commit, git_merge_ff_only, git_merge_no_ff,
+    git_merge_squash, merge_in_progress, update_ref_cas, CommitShape,
 };
 pub use repo::{open, GitRepo};
 pub use status::fetch_worktree_status;

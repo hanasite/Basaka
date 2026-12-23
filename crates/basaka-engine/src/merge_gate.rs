@@ -256,6 +256,7 @@ fn preflight_locked(service: &RepoService, gate_id: &str) -> Result<MergeGate> {
             MergeGateState::Ready,
             EventPayload::MergeGateReady(MergeGateReadyPayload {
                 gate_id: gate_id.to_string(),
+                failure_code: None,
             }),
         )
     } else {
@@ -284,12 +285,15 @@ fn approve_locked(service: &RepoService, gate_id: &str, approved_by: &str) -> Re
         .clone()
         .ok_or_else(|| BasakaError::Internal("ready merge gate has no snapshot".into()))?;
     let workdir = service.repo().cmd().cwd().to_path_buf();
-    let fresh = basaka_git::preflight(
+    let fresh = match basaka_git::preflight(
         &workdir,
         &record.gate.source_ref,
         &record.gate.target_ref,
         record.gate.strategy,
-    )?;
+    ) {
+        Ok(fresh) => fresh,
+        Err(err) => return stale_on_revalidation(service, record, gate_id, err),
+    };
     let mut reasons = Vec::new();
     if basaka_git::snapshot_digest(&fresh) != basaka_git::snapshot_digest(&stored) {
         reasons = stale_reasons(&stored, &fresh);
@@ -336,12 +340,15 @@ fn execute_locked(service: &RepoService, gate_id: &str) -> Result<MergeGate> {
         .clone()
         .ok_or_else(|| BasakaError::Internal("approved merge gate has no snapshot".into()))?;
     let workdir = service.repo().cmd().cwd().to_path_buf();
-    let fresh = basaka_git::preflight(
+    let fresh = match basaka_git::preflight(
         &workdir,
         &record.gate.source_ref,
         &record.gate.target_ref,
         record.gate.strategy,
-    )?;
+    ) {
+        Ok(fresh) => fresh,
+        Err(err) => return stale_on_revalidation(service, record, gate_id, err),
+    };
     let mut reasons = Vec::new();
     if basaka_git::snapshot_digest(&fresh) != basaka_git::snapshot_digest(&stored) {
         reasons = stale_reasons(&stored, &fresh);
@@ -388,7 +395,10 @@ fn execute_validated(
     let tree_oid = fresh.merge_tree.tree_oid.clone();
     let workdir = service.repo().cmd().cwd().to_path_buf();
 
-    let worktrees = service.repo().list_worktrees()?;
+    let worktrees = match service.repo().list_worktrees() {
+        Ok(worktrees) => worktrees,
+        Err(err) => return stale_on_revalidation(service, record, &gate_id, err),
+    };
     let target_wt = match fresh.target.checked_out_in.as_ref() {
         Some(id) => match worktrees.iter().find(|wt| &wt.id == id) {
             Some(wt) => Some(wt.clone()),
@@ -449,77 +459,61 @@ fn execute_validated(
                     service,
                     &mut record,
                     MergeGateState::Ready,
-                    EventPayload::MergeGateReady(MergeGateReadyPayload { gate_id }),
+                    EventPayload::MergeGateReady(MergeGateReadyPayload {
+                        gate_id,
+                        failure_code: Some(BasakaError::WorktreeDirty.code().to_string()),
+                    }),
                 );
             }
 
             if strategy == MergeStrategy::FastForward && merge_base != target_oid {
-                let intent = MergeIntent {
+                let intent = fast_forward_intent(
                     target_ref,
-                    old_oid: target_oid.clone(),
-                    expected_new_oid: source_oid.clone(),
-                    worktree_id: Some(wt.id.clone()),
-                    strategy,
-                };
+                    target_oid.clone(),
+                    source_oid.clone(),
+                    Some(wt.id.clone()),
+                );
                 return fail_fast_forward(service, record, intent, &target_oid, &source_oid);
             }
 
-            // [pending verification] Worktree merge commit oids are predicted
-            // with commit-tree using the same fixed dates, message and flags
-            // passed to git merge. Verified on git 2.55.0 with hooks and
-            // signing disabled; configs that rewrite commit objects would
-            // make the prediction mismatch and surface as a failed execute.
+            // Persist the expected structure (tree/parents/source), never a
+            // predicted commit oid; hooks and commit.cleanup can change the
+            // message and therefore the actual oid.
             let (intent, action) = match strategy {
                 MergeStrategy::FastForward => (
-                    MergeIntent {
-                        target_ref: target_ref.clone(),
-                        old_oid: target_oid.clone(),
-                        expected_new_oid: source_oid.clone(),
-                        worktree_id: Some(wt.id.clone()),
-                        strategy,
-                    },
+                    fast_forward_intent(
+                        target_ref.clone(),
+                        target_oid.clone(),
+                        source_oid.clone(),
+                        Some(wt.id.clone()),
+                    ),
                     WorktreeAction::FfOnly,
                 ),
                 MergeStrategy::MergeCommit => {
                     let date = fixed_date();
                     let message = merge_commit_message(&source_ref, &target_ref);
-                    let expected = basaka_git::commit_tree(
-                        &workdir,
-                        &tree_oid,
-                        &[&target_oid, &source_oid],
-                        &message,
-                        Some(&date),
-                    )?;
-                    let intent = MergeIntent {
-                        target_ref: target_ref.clone(),
-                        old_oid: target_oid.clone(),
-                        expected_new_oid: expected,
-                        worktree_id: Some(wt.id.clone()),
-                        strategy,
-                    };
+                    let intent = merge_commit_intent(
+                        target_ref.clone(),
+                        target_oid.clone(),
+                        source_oid.clone(),
+                        tree_oid.clone(),
+                        Some(wt.id.clone()),
+                    );
                     (intent, WorktreeAction::MergeCommit { message, date })
                 }
                 MergeStrategy::Squash => {
                     let date = fixed_date();
                     let message = squash_commit_message(&source_ref, &target_ref);
-                    let expected = basaka_git::commit_tree(
-                        &workdir,
-                        &tree_oid,
-                        &[&target_oid],
-                        &message,
-                        Some(&date),
-                    )?;
-                    let intent = MergeIntent {
-                        target_ref: target_ref.clone(),
-                        old_oid: target_oid.clone(),
-                        expected_new_oid: expected,
-                        worktree_id: Some(wt.id.clone()),
-                        strategy,
-                    };
+                    let intent = squash_intent(
+                        target_ref.clone(),
+                        target_oid.clone(),
+                        source_oid.clone(),
+                        tree_oid.clone(),
+                        Some(wt.id.clone()),
+                    );
                     (intent, WorktreeAction::Squash { message, date })
                 }
             };
-            let expected = intent.expected_new_oid.clone();
             record.intent = Some(intent.clone());
             write_transition(
                 service,
@@ -527,7 +521,7 @@ fn execute_validated(
                 MergeGateState::Merging,
                 EventPayload::MergeGateMerging(MergeGateMergingPayload {
                     gate_id: gate_id.clone(),
-                    intent,
+                    intent: intent.clone(),
                 }),
             )?;
 
@@ -569,44 +563,83 @@ fn execute_validated(
                 };
                 return finish_failure(service, record, &code, message, Some(&wt.path), true);
             }
-            let current = basaka_git::current_ref_oid(&workdir, &target_ref)?;
-            if current.as_deref() != Some(expected.as_str()) {
-                let message = format!(
-                    "target ref {} is {}, expected merge result {}",
-                    target_ref,
-                    current.as_deref().unwrap_or("<missing>"),
-                    expected
-                );
+            let actual = match basaka_git::current_ref_oid(&workdir, &target_ref)? {
+                Some(oid) => oid,
+                None => {
+                    return finish_failure(
+                        service,
+                        record,
+                        "COMMAND_FAILED",
+                        format!("target ref {} is missing after merge", target_ref),
+                        Some(&wt.path),
+                        true,
+                    );
+                }
+            };
+            let head = basaka_git::current_ref_oid(&wt.path, "HEAD")?;
+            if head.as_deref() != Some(actual.as_str()) {
                 return finish_failure(
                     service,
                     record,
                     "COMMAND_FAILED",
-                    message,
+                    format!(
+                        "worktree HEAD is {}, target ref {} is {}",
+                        head.as_deref().unwrap_or("<missing>"),
+                        target_ref,
+                        actual
+                    ),
                     Some(&wt.path),
                     true,
                 );
             }
-            finish_success(service, record, expected, MergeMode::WorktreeMerge)
+            match shape_matches_intent(&workdir, &actual, &intent) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return finish_failure(
+                        service,
+                        record,
+                        "COMMAND_FAILED",
+                        format!(
+                            "merge result {} does not match the preflight tree/parents (tree {}, parents {:?})",
+                            actual, tree_oid, intent.expected_parents
+                        ),
+                        Some(&wt.path),
+                        true,
+                    );
+                }
+                Err(err) => {
+                    return finish_failure(
+                        service,
+                        record,
+                        err.code(),
+                        err.to_string(),
+                        Some(&wt.path),
+                        true,
+                    );
+                }
+            }
+            finish_success(service, record, actual, MergeMode::WorktreeMerge)
         }
         None => {
             if strategy == MergeStrategy::FastForward && merge_base != target_oid {
-                let intent = MergeIntent {
+                let intent = fast_forward_intent(
                     target_ref,
-                    old_oid: target_oid.clone(),
-                    expected_new_oid: source_oid.clone(),
-                    worktree_id: None,
-                    strategy,
-                };
+                    target_oid.clone(),
+                    source_oid.clone(),
+                    None,
+                );
                 return fail_fast_forward(service, record, intent, &target_oid, &source_oid);
             }
-            let intent = match strategy {
-                MergeStrategy::FastForward => MergeIntent {
-                    target_ref: target_ref.clone(),
-                    old_oid: target_oid.clone(),
-                    expected_new_oid: source_oid.clone(),
-                    worktree_id: None,
-                    strategy,
-                },
+            let (intent, expected) = match strategy {
+                MergeStrategy::FastForward => (
+                    fast_forward_intent(
+                        target_ref.clone(),
+                        target_oid.clone(),
+                        source_oid.clone(),
+                        None,
+                    ),
+                    source_oid.clone(),
+                ),
                 MergeStrategy::MergeCommit => {
                     let message = merge_commit_message(&source_ref, &target_ref);
                     let expected = basaka_git::commit_tree(
@@ -616,13 +649,14 @@ fn execute_validated(
                         &message,
                         None,
                     )?;
-                    MergeIntent {
-                        target_ref: target_ref.clone(),
-                        old_oid: target_oid.clone(),
-                        expected_new_oid: expected,
-                        worktree_id: None,
-                        strategy,
-                    }
+                    let intent = merge_commit_intent(
+                        target_ref.clone(),
+                        target_oid.clone(),
+                        source_oid.clone(),
+                        tree_oid.clone(),
+                        None,
+                    );
+                    (intent, expected)
                 }
                 MergeStrategy::Squash => {
                     let message = squash_commit_message(&source_ref, &target_ref);
@@ -633,16 +667,16 @@ fn execute_validated(
                         &message,
                         None,
                     )?;
-                    MergeIntent {
-                        target_ref: target_ref.clone(),
-                        old_oid: target_oid.clone(),
-                        expected_new_oid: expected,
-                        worktree_id: None,
-                        strategy,
-                    }
+                    let intent = squash_intent(
+                        target_ref.clone(),
+                        target_oid.clone(),
+                        source_oid.clone(),
+                        tree_oid.clone(),
+                        None,
+                    );
+                    (intent, expected)
                 }
             };
-            let expected = intent.expected_new_oid.clone();
             record.intent = Some(intent.clone());
             write_transition(
                 service,
@@ -650,7 +684,7 @@ fn execute_validated(
                 MergeGateState::Merging,
                 EventPayload::MergeGateMerging(MergeGateMergingPayload {
                     gate_id: gate_id.clone(),
-                    intent,
+                    intent: intent.clone(),
                 }),
             )?;
 
@@ -678,6 +712,32 @@ fn execute_validated(
                         None,
                         true,
                     );
+                }
+                match shape_matches_intent(&workdir, &expected, &intent) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return finish_failure(
+                            service,
+                            record,
+                            "COMMAND_FAILED",
+                            format!(
+                                "CAS result {} does not match the preflight tree/parents",
+                                expected
+                            ),
+                            None,
+                            true,
+                        );
+                    }
+                    Err(err) => {
+                        return finish_failure(
+                            service,
+                            record,
+                            err.code(),
+                            err.to_string(),
+                            None,
+                            true,
+                        );
+                    }
                 }
                 return finish_success(service, record, expected, MergeMode::CasRefUpdate);
             }
@@ -740,25 +800,30 @@ fn recover_locked(service: &RepoService) -> Result<Vec<MergeGate>> {
 
         let resolution = match record.intent.clone() {
             Some(intent) => {
-                if current.as_deref() == Some(intent.expected_new_oid.as_str()) {
-                    let mode = if intent.worktree_id.is_some() {
-                        MergeMode::WorktreeMerge
-                    } else {
-                        MergeMode::CasRefUpdate
-                    };
-                    Resolution::Merged(intent.expected_new_oid.clone(), mode)
-                } else if current.as_deref() == Some(intent.old_oid.as_str()) {
+                if current.as_deref() == Some(intent.old_oid.as_str()) {
                     Resolution::Failed(format!(
                         "merge interrupted before target ref update (target still at {}); gate failed, safe to retry",
                         intent.old_oid
                     ))
+                } else if let Some(actual) = current.as_deref() {
+                    let matches = shape_matches_intent(&workdir, actual, &intent).unwrap_or(false);
+                    if matches {
+                        let mode = if intent.worktree_id.is_some() {
+                            MergeMode::WorktreeMerge
+                        } else {
+                            MergeMode::CasRefUpdate
+                        };
+                        Resolution::Merged(actual.to_string(), mode)
+                    } else {
+                        Resolution::Stale(format!(
+                            "target ref {} moved: found {}, expected old {} or a commit matching the merge intent (strategy {:?})",
+                            target_ref, actual, intent.old_oid, intent.strategy
+                        ))
+                    }
                 } else {
                     Resolution::Stale(format!(
-                        "target ref {} moved: expected old {} or new {}, found {}",
-                        target_ref,
-                        intent.old_oid,
-                        intent.expected_new_oid,
-                        current.as_deref().unwrap_or("<missing>")
+                        "target ref {} moved: ref is missing (expected old {})",
+                        target_ref, intent.old_oid
                     ))
                 }
             }
@@ -1015,6 +1080,15 @@ fn write_transition(
             "invalid merge gate transition: {from:?} -> {to:?}"
         )));
     }
+    if matches!(
+        to,
+        MergeGateState::Stale
+            | MergeGateState::Ready
+            | MergeGateState::Cancelled
+            | MergeGateState::Rejected
+    ) {
+        record.gate.approved_by = None;
+    }
     record.gate.state = to;
     record.gate.updated_at = utc_now();
     let record_json = serde_json::to_string(record)?;
@@ -1026,6 +1100,98 @@ fn write_transition(
         &record_json,
     )?;
     Ok(record.gate.clone())
+}
+
+fn stale_on_revalidation(
+    service: &RepoService,
+    mut record: MergeGateRecord,
+    gate_id: &str,
+    err: BasakaError,
+) -> Result<MergeGate> {
+    let reason = format!("revalidation failed: {}: {}", err.code(), err);
+    record.gate.failure = None;
+    record.intent = None;
+    write_transition(
+        service,
+        &mut record,
+        MergeGateState::Stale,
+        EventPayload::MergeGateStale(MergeGateStalePayload {
+            gate_id: gate_id.to_string(),
+            reasons: vec![reason],
+        }),
+    )
+}
+
+fn fast_forward_intent(
+    target_ref: String,
+    old_oid: String,
+    source_oid: String,
+    worktree_id: Option<basaka_core::ids::WorktreeId>,
+) -> MergeIntent {
+    MergeIntent {
+        target_ref,
+        old_oid,
+        source_oid: Some(source_oid),
+        tree_oid: None,
+        expected_parents: Vec::new(),
+        worktree_id,
+        strategy: MergeStrategy::FastForward,
+    }
+}
+
+fn merge_commit_intent(
+    target_ref: String,
+    old_oid: String,
+    source_oid: String,
+    tree_oid: String,
+    worktree_id: Option<basaka_core::ids::WorktreeId>,
+) -> MergeIntent {
+    MergeIntent {
+        target_ref,
+        old_oid: old_oid.clone(),
+        source_oid: Some(source_oid.clone()),
+        tree_oid: Some(tree_oid),
+        expected_parents: vec![old_oid, source_oid],
+        worktree_id,
+        strategy: MergeStrategy::MergeCommit,
+    }
+}
+
+fn squash_intent(
+    target_ref: String,
+    old_oid: String,
+    source_oid: String,
+    tree_oid: String,
+    worktree_id: Option<basaka_core::ids::WorktreeId>,
+) -> MergeIntent {
+    MergeIntent {
+        target_ref,
+        old_oid: old_oid.clone(),
+        source_oid: Some(source_oid),
+        tree_oid: Some(tree_oid),
+        expected_parents: vec![old_oid],
+        worktree_id,
+        strategy: MergeStrategy::Squash,
+    }
+}
+
+/// Validate an actual target commit tip against the persisted merge intent.
+fn shape_matches_intent(workdir: &std::path::Path, actual_oid: &str, intent: &MergeIntent) -> Result<bool> {
+    match intent.strategy {
+        MergeStrategy::FastForward => {
+            Ok(intent.source_oid.as_deref() == Some(actual_oid))
+        }
+        MergeStrategy::MergeCommit | MergeStrategy::Squash => {
+            let Some(tree_oid) = intent.tree_oid.as_deref() else {
+                return Ok(false);
+            };
+            if intent.expected_parents.is_empty() {
+                return Ok(false);
+            }
+            let shape = basaka_git::commit_shape(workdir, actual_oid)?;
+            Ok(shape.tree_oid == tree_oid && shape.parents == intent.expected_parents)
+        }
+    }
 }
 
 fn normalize_ref(input: &str) -> String {
@@ -1242,26 +1408,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn recovery_resolves_to_merged_when_target_has_expected_oid() {
+    async fn recovery_resolves_to_merged_when_target_matches_intent_structure() {
         let (repo, target_old, feat_oid, _init) = path_b_repo();
         let service = RepoService::open(repo.path()).await.unwrap();
         let gate = approved_gate(&service, "feat", "target", MergeStrategy::MergeCommit).await;
-        let intent = MergeIntent {
-            target_ref: "refs/heads/target".into(),
-            old_oid: target_old.clone(),
-            expected_new_oid: feat_oid.clone(),
-            worktree_id: None,
-            strategy: MergeStrategy::MergeCommit,
-        };
+        let tree = repo
+            .git(&["merge-tree", "--write-tree", &target_old, &feat_oid])
+            .lines()
+            .next()
+            .unwrap()
+            .trim()
+            .to_string();
+        let actual = basaka_git::commit_tree(
+            repo.path(),
+            &tree,
+            &[&target_old, &feat_oid],
+            "Merge feat into target",
+            None,
+        )
+        .unwrap();
+        let intent = merge_commit_intent(
+            "refs/heads/target".into(),
+            target_old.clone(),
+            feat_oid.clone(),
+            tree.clone(),
+            None,
+        );
         write_merging_record(&service, &gate, intent);
-        repo.git(&["update-ref", "refs/heads/target", &feat_oid]);
+        repo.git(&["update-ref", "refs/heads/target", &actual]);
         let before = service.store().latest_seq().unwrap();
         drop(service);
 
         let service = RepoService::open(repo.path()).await.unwrap();
         let stored = service.merge_get(&gate.id).await.unwrap().unwrap();
         assert_eq!(stored.state, MergeGateState::Merged);
-        assert_eq!(stored.result_oid.as_deref(), Some(feat_oid.as_str()));
+        assert_eq!(stored.result_oid.as_deref(), Some(actual.as_str()));
 
         let events = service
             .store()
@@ -1286,27 +1467,22 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        assert_eq!(merged.result_oid, feat_oid);
+        assert_eq!(merged.result_oid, actual);
         assert_eq!(merged.mode, MergeMode::CasRefUpdate);
 
         let rows = service.store().merge_gates(service.repo_id()).unwrap();
         let row = rows.iter().find(|row| row.id == gate.id).unwrap();
         assert_eq!(row.state, MergeGateState::Merged);
-        assert_eq!(row.result_oid.as_deref(), Some(feat_oid.as_str()));
+        assert_eq!(row.result_oid.as_deref(), Some(actual.as_str()));
     }
 
     #[tokio::test]
     async fn recovery_resolves_to_failed_when_target_still_at_old_oid() {
         let (repo, target_old, feat_oid, _init) = path_b_repo();
         let service = RepoService::open(repo.path()).await.unwrap();
-        let gate = approved_gate(&service, "feat", "target", MergeStrategy::MergeCommit).await;
-        let intent = MergeIntent {
-            target_ref: "refs/heads/target".into(),
-            old_oid: target_old.clone(),
-            expected_new_oid: feat_oid.clone(),
-            worktree_id: None,
-            strategy: MergeStrategy::MergeCommit,
-        };
+        let gate = approved_gate(&service, "feat", "target", MergeStrategy::FastForward).await;
+        let intent =
+            fast_forward_intent("refs/heads/target".into(), target_old.clone(), feat_oid, None);
         write_merging_record(&service, &gate, intent);
         let before = service.store().latest_seq().unwrap();
         drop(service);
@@ -1336,14 +1512,9 @@ mod tests {
     async fn recovery_resolves_to_stale_when_target_moved_elsewhere() {
         let (repo, target_old, feat_oid, init) = path_b_repo();
         let service = RepoService::open(repo.path()).await.unwrap();
-        let gate = approved_gate(&service, "feat", "target", MergeStrategy::MergeCommit).await;
-        let intent = MergeIntent {
-            target_ref: "refs/heads/target".into(),
-            old_oid: target_old.clone(),
-            expected_new_oid: feat_oid.clone(),
-            worktree_id: None,
-            strategy: MergeStrategy::MergeCommit,
-        };
+        let gate = approved_gate(&service, "feat", "target", MergeStrategy::FastForward).await;
+        let intent =
+            fast_forward_intent("refs/heads/target".into(), target_old.clone(), feat_oid, None);
         write_merging_record(&service, &gate, intent);
         repo.git(&["update-ref", "refs/heads/target", &init]);
         let before = service.store().latest_seq().unwrap();
@@ -1391,13 +1562,20 @@ mod tests {
             .find(|wt| wt.is_main)
             .unwrap()
             .id;
-        let intent = MergeIntent {
-            target_ref: "refs/heads/main".into(),
-            old_oid: main_oid.clone(),
-            expected_new_oid: feat_oid.clone(),
-            worktree_id: Some(worktree_id),
-            strategy: MergeStrategy::MergeCommit,
-        };
+        let tree = repo
+            .git(&["merge-tree", "--write-tree", &main_oid, &feat_oid])
+            .lines()
+            .next()
+            .unwrap()
+            .trim()
+            .to_string();
+        let intent = merge_commit_intent(
+            "refs/heads/main".into(),
+            main_oid.clone(),
+            feat_oid.clone(),
+            tree,
+            Some(worktree_id),
+        );
         write_merging_record(&service, &gate, intent);
         let merge_head = repo.path().join(".git").join("MERGE_HEAD");
         std::fs::write(&merge_head, format!("{feat_oid}\n")).unwrap();

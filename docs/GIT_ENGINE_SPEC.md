@@ -107,12 +107,12 @@ PreflightSnapshot {
 - **目标分支当前被某个 worktree 检出**（包括主工作树）：
   - 要求该 worktree 的 index 与 working tree **干净**（无 staged、无 unstaged、无冲突；untracked 文件若会被合并覆盖则拒绝——由 `git merge` 的检查保证 [待实测]）；不干净 → 拒绝，状态回到 `Ready` 并提示；
   - 在引擎锁内，于该 worktree 执行真正的 `git merge`（按 strategy：`--no-ff`/`--ff-only`/`--squash`），使 HEAD/index/工作区一致更新；
-  - 合并前再次校验快照；合并后重新扫描并核对 target tip 等于预期 [待实测 merge 输出与结果校验方式]。
+  - 合并前再次校验快照；合并后读取实际 target tip/HEAD，校验其 tree 与 parents 符合预检快照（MergeCommit: tree == merge_tree.tree_oid 且 parents == [old_target, source]；Squash: tree == merge_tree.tree_oid 且 parents == [old_target]；FastForward: tip == source_oid），再以实际 oid 记录结果并重新扫描 [待实测 merge 输出与结果校验方式]。
 - **目标分支未被任何 worktree 检出**：
   - 使用 `git merge-tree --write-tree` 产出树 + `git commit-tree` 生成合并提交（或 fast-forward 直接取 source_oid，squash 生成单父提交）[待实测 各策略实现细节]；
   - 用 `git update-ref <target_ref> <new_oid> <old_oid>` CAS 更新；失败（old 不匹配）→ `Stale`；
   - 不触碰任何工作区。
-- **失败/中断恢复**：`merge_gate.merging` 事件持久化预期结果（新旧 oid、路径）。引擎重启时若发现 Merging 状态：核对 target ref 当前值——等于预期新 oid → 转 `Merged`；等于旧 oid → 转 `Failed`（可重试）；其他 → `Stale`。发出 `merge_gate.recovered`。对有工作区的 `git merge` 中断（可能留下 MERGE_HEAD）：检测该状态并向用户报告，不自动 `--abort` [待实测]。
+- **失败/中断恢复**：`merge_gate.merging` 事件持久化合并意图（`old_oid`、`source_oid`、`tree_oid`、`expected_parents`、路径、策略；不持久化预测的新 oid）。引擎重启时若发现 Merging 状态：核对 target ref 当前值——等于旧 oid → 转 `Failed`（可重试）；已移动且提交结构（tree 与 parents，FastForward 时 tip == source_oid）与意图一致 → 转 `Merged`（结果取实际 oid）；其他 → `Stale`。发出 `merge_gate.recovered`。对有工作区的 `git merge` 中断（可能留下 MERGE_HEAD）：检测该状态并向用户报告，不自动 `--abort` [待实测]。
 
 ### 6.5 错误码
 `GIT_NOT_FOUND`、`NOT_A_REPO`、`UNSUPPORTED_GIT_VERSION`、`GIT_BUSY`（index.lock）、`CONFLICT_STATE_CHANGED`（快照失效）、`WORKTREE_DIRTY`、`WORKTREE_PATH_EXISTS`、`BRANCH_CHECKED_OUT`、`REF_CAS_FAILED`、`MERGE_CONFLICT`、`COMMAND_FAILED{code,stderr}`、`TIMEOUT`。

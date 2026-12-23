@@ -41,6 +41,18 @@ fn rev_parse(repo: &TestRepo, rev: &str) -> String {
     repo.git_ok(&["rev-parse", rev]).trim().to_string()
 }
 
+async fn stored_snapshot(service: &RepoService, gate_id: &str) -> basaka_core::merge::PreflightSnapshot {
+    // The snapshot is captured at preflight; re-read it from the gate record
+    // via the store's record JSON to avoid changing public Merges API.
+    let raw = service
+        .store()
+        .merge_gate_record_json(gate_id)
+        .unwrap()
+        .expect("gate record");
+    let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    serde_json::from_value(value["gate"]["snapshot"].clone()).unwrap()
+}
+
 #[tokio::test]
 async fn path_a_merge_commit_success() {
     let (repo, main_old, feat_oid) = diverged_main_feat();
@@ -103,6 +115,29 @@ async fn path_a_merge_commit_success() {
     assert_eq!(merged.mode, MergeMode::WorktreeMerge);
     assert!(types.contains(&"ref.updated"));
 
+    let merging = events
+        .iter()
+        .find_map(|event| match &event.payload {
+            EventPayload::MergeGateMerging(p) => Some(p),
+            _ => None,
+        })
+        .unwrap();
+    let snapshot = stored_snapshot(&service, &gate.id).await;
+    assert_eq!(merging.intent.source_oid.as_deref(), Some(feat_oid.as_str()));
+    assert_eq!(
+        merging.intent.tree_oid.as_deref(),
+        Some(snapshot.merge_tree.tree_oid.as_str())
+    );
+    assert_eq!(
+        merging.intent.expected_parents,
+        vec![main_old.clone(), feat_oid.clone()]
+    );
+    let serialized = serde_json::to_value(&events.iter().find(|event| matches!(event.payload, EventPayload::MergeGateMerging(_))).unwrap()).unwrap();
+    assert!(
+        serialized["payload"]["intent"].get("expected_new_oid").is_none(),
+        "intent must not persist a predicted oid: {serialized}"
+    );
+
     let stored = service.merge_get(&gate.id).await.unwrap().unwrap();
     assert_eq!(stored.state, MergeGateState::Merged);
     assert_eq!(stored.result_oid.as_deref(), Some(result.as_str()));
@@ -140,6 +175,44 @@ async fn path_a_dirty_target_rejected() {
     assert!(!types.contains(&"merge_gate.merging"), "{types:?}");
     assert!(!types.contains(&"merge_gate.merged"), "{types:?}");
     assert!(types.contains(&"merge_gate.ready"), "{types:?}");
+    let ready_event = events
+        .iter()
+        .find_map(|event| match &event.payload {
+            EventPayload::MergeGateReady(p) => Some(p),
+            _ => None,
+        })
+        .expect("ready event");
+    assert_eq!(
+        ready_event.failure_code.as_deref(),
+        Some("WORKTREE_DIRTY")
+    );
+
+    let rows = service.store().merge_gates(service.repo_id()).unwrap();
+    let row = rows.iter().find(|row| row.id == gate.id).unwrap();
+    assert_eq!(row.state, MergeGateState::Ready);
+    assert_eq!(row.approved_by, None);
+    assert_eq!(row.failure_code.as_deref(), Some("WORKTREE_DIRTY"));
+    assert_eq!(row.failure_message, None);
+
+    // Re-preflight from Ready clears the stale approval and failure note.
+    let before_repreflight = service.store().latest_seq().unwrap();
+    let gate = service.merge_preflight(&gate.id).await.unwrap();
+    assert_eq!(gate.state, MergeGateState::Ready);
+    assert!(gate.failure.is_none());
+    let events = events_of(&service, before_repreflight + 1);
+    let ready_event = events
+        .iter()
+        .find_map(|event| match &event.payload {
+            EventPayload::MergeGateReady(p) => Some(p),
+            _ => None,
+        })
+        .expect("ready event after re-preflight");
+    assert!(ready_event.failure_code.is_none());
+    let rows = service.store().merge_gates(service.repo_id()).unwrap();
+    let row = rows.iter().find(|row| row.id == gate.id).unwrap();
+    assert_eq!(row.state, MergeGateState::Ready);
+    assert_eq!(row.approved_by, None);
+    assert_eq!(row.failure_code, None);
 }
 
 #[tokio::test]
@@ -449,4 +522,248 @@ async fn state_machine_preconditions_and_cancel_reject() {
     assert_eq!(rejected_event.reason.as_deref(), Some("not now"));
     let err = service.merge_preflight(&gate.id).await.unwrap_err();
     assert_eq!(err.code(), "CONFLICT_STATE_CHANGED");
+}
+
+fn install_prepare_commit_msg_hook(repo: &TestRepo, marker: &str) {
+    let hooks = repo.path().join(".git").join("hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    let hook = hooks.join("prepare-commit-msg");
+    std::fs::write(
+        &hook,
+        format!("#!/bin/sh\necho \"{marker}\" >> \"$1\"\n"),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn path_a_merge_commit_survives_prepare_commit_msg_hook() {
+    let (repo, main_old, feat_oid) = diverged_main_feat();
+    install_prepare_commit_msg_hook(&repo, "hook-marker");
+    let service = RepoService::open(repo.path()).await.unwrap();
+
+    let gate = service
+        .merge_create("feat", "main", MergeStrategy::MergeCommit)
+        .await
+        .unwrap();
+    let gate = service.merge_preflight(&gate.id).await.unwrap();
+    assert_eq!(gate.state, MergeGateState::Ready);
+    let snapshot_tree = gate
+        .snapshot
+        .as_ref()
+        .unwrap()
+        .merge_tree
+        .tree_oid
+        .clone();
+    let gate = service.merge_approve(&gate.id, "human").await.unwrap();
+    let before = service.store().latest_seq().unwrap();
+    let gate = service.merge_execute(&gate.id).await.unwrap();
+    assert_eq!(gate.state, MergeGateState::Merged);
+    let result = gate.result_oid.clone().expect("result oid");
+
+    assert_eq!(repo.head_oid(), result);
+    assert_ne!(result, main_old);
+    let parents = repo.git_ok(&["rev-list", "--parents", "-n", "1", &result]);
+    let parts: Vec<&str> = parents.split_whitespace().collect();
+    assert_eq!(parts[1], main_old);
+    assert_eq!(parts[2], feat_oid);
+    let tree = repo
+        .git_ok(&["rev-parse", "--verify", &format!("{result}^{{tree}}")])
+        .trim()
+        .to_string();
+    assert_eq!(tree, snapshot_tree);
+    let message = repo.git_ok(&["log", "-1", "--format=%B", &result]);
+    assert!(message.contains("hook-marker"), "message: {message}");
+    assert!(repo.git_ok(&["status", "--porcelain"]).trim().is_empty());
+
+    let events = events_of(&service, before);
+    let merged = events
+        .iter()
+        .find_map(|event| match &event.payload {
+            EventPayload::MergeGateMerged(p) => Some(p),
+            _ => None,
+        })
+        .expect("merged event");
+    assert_eq!(merged.result_oid, result);
+    assert_eq!(merged.mode, MergeMode::WorktreeMerge);
+}
+
+#[tokio::test]
+async fn path_a_squash_survives_commit_cleanup_verbatim() {
+    let (repo, main_old, feat_oid) = diverged_main_feat();
+    repo.git_ok(&["config", "commit.cleanup", "verbatim"]);
+    let service = RepoService::open(repo.path()).await.unwrap();
+
+    let gate = service
+        .merge_create("feat", "main", MergeStrategy::Squash)
+        .await
+        .unwrap();
+    let gate = service.merge_preflight(&gate.id).await.unwrap();
+    assert_eq!(gate.state, MergeGateState::Ready);
+    let snapshot_tree = gate
+        .snapshot
+        .as_ref()
+        .unwrap()
+        .merge_tree
+        .tree_oid
+        .clone();
+    let gate = service.merge_approve(&gate.id, "human").await.unwrap();
+    let gate = service.merge_execute(&gate.id).await.unwrap();
+    assert_eq!(gate.state, MergeGateState::Merged);
+    let result = gate.result_oid.clone().expect("result oid");
+
+    assert_eq!(repo.head_oid(), result);
+    let parents = repo.git_ok(&["rev-list", "--parents", "-n", "1", &result]);
+    let parts: Vec<&str> = parents.split_whitespace().collect();
+    assert_eq!(parts.len(), 2, "squash must have one parent: {parents}");
+    assert_eq!(parts[1], main_old);
+    let tree = repo
+        .git_ok(&["rev-parse", "--verify", &format!("{result}^{{tree}}")])
+        .trim()
+        .to_string();
+    assert_eq!(tree, snapshot_tree);
+    assert_eq!(repo.git_ok(&["show", &format!("{result}:feat.txt")]), "feat\n");
+    assert!(repo.git_ok(&["status", "--porcelain"]).trim().is_empty());
+    assert_ne!(result, feat_oid);
+}
+
+#[tokio::test]
+async fn execute_revalidation_failure_marks_stale() {
+    let (repo, _target_old, _feat_oid, _init) = path_b_repo();
+    let service = RepoService::open(repo.path()).await.unwrap();
+    let gate = service
+        .merge_create("feat", "target", MergeStrategy::MergeCommit)
+        .await
+        .unwrap();
+    let gate = service.merge_preflight(&gate.id).await.unwrap();
+    assert_eq!(gate.state, MergeGateState::Ready);
+    let gate = service.merge_approve(&gate.id, "human").await.unwrap();
+    assert_eq!(gate.state, MergeGateState::Approved);
+    let before = service.store().latest_seq().unwrap();
+
+    repo.git_ok(&["branch", "-D", "target"]);
+    let gate = service.merge_execute(&gate.id).await.unwrap();
+    assert_eq!(gate.state, MergeGateState::Stale);
+    assert!(gate.failure.is_none());
+    assert!(gate.approved_by.is_none());
+
+    let events = events_of(&service, before);
+    let types = payload_types(&events);
+    assert!(types.contains(&"merge_gate.stale"), "{types:?}");
+    assert!(!types.contains(&"merge_gate.merging"), "{types:?}");
+    assert!(!types.contains(&"merge_gate.merged"), "{types:?}");
+    let stale = events
+        .iter()
+        .find_map(|event| match &event.payload {
+            EventPayload::MergeGateStale(p) => Some(p),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        stale
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("revalidation failed")),
+        "{:?}",
+        stale.reasons
+    );
+    let rows = service.store().merge_gates(service.repo_id()).unwrap();
+    let row = rows.iter().find(|row| row.id == gate.id).unwrap();
+    assert_eq!(row.state, MergeGateState::Stale);
+    assert_eq!(row.approved_by, None);
+    assert_eq!(row.failure_code, None);
+}
+
+#[tokio::test]
+async fn approve_revalidation_failure_marks_stale() {
+    let (repo, _target_old, _feat_oid, _init) = path_b_repo();
+    let service = RepoService::open(repo.path()).await.unwrap();
+    let gate = service
+        .merge_create("feat", "target", MergeStrategy::MergeCommit)
+        .await
+        .unwrap();
+    let gate = service.merge_preflight(&gate.id).await.unwrap();
+    assert_eq!(gate.state, MergeGateState::Ready);
+    let before = service.store().latest_seq().unwrap();
+
+    repo.git_ok(&["branch", "-D", "target"]);
+    let gate = service.merge_approve(&gate.id, "human").await.unwrap();
+    assert_eq!(gate.state, MergeGateState::Stale);
+    assert!(gate.approved_by.is_none());
+
+    let events = events_of(&service, before);
+    let types = payload_types(&events);
+    assert!(types.contains(&"merge_gate.stale"), "{types:?}");
+    assert!(!types.contains(&"merge_gate.approved"), "{types:?}");
+    let stale = events
+        .iter()
+        .find_map(|event| match &event.payload {
+            EventPayload::MergeGateStale(p) => Some(p),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        stale
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("revalidation failed")),
+        "{:?}",
+        stale.reasons
+    );
+    let rows = service.store().merge_gates(service.repo_id()).unwrap();
+    let row = rows.iter().find(|row| row.id == gate.id).unwrap();
+    assert_eq!(row.state, MergeGateState::Stale);
+    assert_eq!(row.approved_by, None);
+}
+
+#[tokio::test]
+async fn revalidation_unrelated_histories_marks_stale() {
+    let (repo, target_old, _feat_oid, _init) = path_b_repo();
+    let service = RepoService::open(repo.path()).await.unwrap();
+    let gate = service
+        .merge_create("feat", "target", MergeStrategy::MergeCommit)
+        .await
+        .unwrap();
+    let gate = service.merge_preflight(&gate.id).await.unwrap();
+    assert_eq!(gate.state, MergeGateState::Ready);
+    let gate = service.merge_approve(&gate.id, "human").await.unwrap();
+    assert_eq!(gate.state, MergeGateState::Approved);
+
+    let tree = repo
+        .git_ok(&["rev-parse", "--verify", "HEAD^{tree}"])
+        .trim()
+        .to_string();
+    let orphan = repo
+        .git_ok(&["commit-tree", &tree, "-m", "orphan root"])
+        .trim()
+        .to_string();
+    repo.git_ok(&["update-ref", "refs/heads/target", &orphan]);
+    assert_ne!(orphan, target_old);
+    let before = service.store().latest_seq().unwrap();
+
+    let gate = service.merge_execute(&gate.id).await.unwrap();
+    assert_eq!(gate.state, MergeGateState::Stale);
+    assert_eq!(rev_parse(&repo, "refs/heads/target"), orphan);
+    let events = events_of(&service, before);
+    let stale = events
+        .iter()
+        .find_map(|event| match &event.payload {
+            EventPayload::MergeGateStale(p) => Some(p),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        stale
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("revalidation failed")),
+        "{:?}",
+        stale.reasons
+    );
+    let types = payload_types(&events);
+    assert!(!types.contains(&"merge_gate.merging"), "{types:?}");
 }

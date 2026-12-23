@@ -32,6 +32,9 @@ fn commit_tree_is_deterministic_and_cas_writes_ref() {
     let first = commit_tree(repo.path(), &tree, &[&main, &feat], "Merge feat", Some(DATE)).unwrap();
     let second = commit_tree(repo.path(), &tree, &[&main, &feat], "Merge feat", Some(DATE)).unwrap();
     assert_eq!(first, second);
+    let shape = basaka_git::commit_shape(repo.path(), &first).unwrap();
+    assert_eq!(shape.tree_oid, tree);
+    assert_eq!(shape.parents, vec![main.clone(), feat.clone()]);
 
     let wrong_old = update_ref_cas(repo.path(), "refs/heads/main", &first, &feat).unwrap();
     assert_ne!(wrong_old.code, 0);

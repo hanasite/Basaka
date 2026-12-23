@@ -95,6 +95,7 @@ fn sample_events(root: &std::path::Path) -> Vec<NewEvent> {
         .with_repo("r_test"),
         NewEvent::engine(EventPayload::MergeGateReady(MergeGateReadyPayload {
             gate_id: "g1".into(),
+            failure_code: None,
         }))
         .with_repo("r_test"),
         NewEvent::engine(EventPayload::MergeGateApproved(MergeGateApprovedPayload {

@@ -89,6 +89,37 @@ pub fn update_ref_cas(
     GitCmd::new(cwd).run(&["update-ref", ref_name, new_oid, old_oid])
 }
 
+/// Tree and parent oids of a commit, used to validate a merge result
+/// structurally instead of predicting its commit oid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitShape {
+    pub tree_oid: String,
+    pub parents: Vec<String>,
+}
+
+/// Read the tree oid and parent list of commit `oid`.
+pub fn commit_shape(cwd: &Path, oid: &str) -> Result<CommitShape> {
+    ensure_oid("commit", oid)?;
+    let tree_out = GitCmd::new(cwd).run_checked(&["rev-parse", "--verify", &format!("{oid}^{{tree}}")])?;
+    let tree_oid = tree_out.stdout_lossy().trim().to_string();
+    if !is_oid(&tree_oid) {
+        return Err(BasakaError::Internal(format!(
+            "rev-parse returned unexpected tree oid: {tree_oid:?}"
+        )));
+    }
+    let parents_out = GitCmd::new(cwd).run_checked(&["rev-list", "--parents", "-n", "1", oid])?;
+    let text = parents_out.stdout_lossy();
+    let mut parts = text.split_whitespace();
+    let first = parts.next().unwrap_or("");
+    if first != oid {
+        return Err(BasakaError::Internal(format!(
+            "rev-list returned unexpected commit oid: {first:?}"
+        )));
+    }
+    let parents = parts.map(str::to_string).collect();
+    Ok(CommitShape { tree_oid, parents })
+}
+
 /// Current commit oid of `ref_name`, or `None` when the ref does not exist.
 pub fn current_ref_oid(cwd: &Path, ref_name: &str) -> Result<Option<String>> {
     ensure_ref(ref_name)?;
