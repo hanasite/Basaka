@@ -549,9 +549,11 @@ impl EventStore {
             .map_err(sql_err)?;
         }
         tx.commit().map_err(sql_err)?;
-        drop(conn);
-
+        // Broadcast while still holding the connection lock so subscribers
+        // observe events in strictly increasing seq order even when several
+        // threads append concurrently.
         let _ = self.inner.tx.send(envelope.clone());
+        drop(conn);
         Ok(envelope)
     }
 

@@ -240,6 +240,50 @@ async fn subscribe_receives_committed_events() {
     assert_eq!(received, env);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn broadcast_preserves_seq_order_under_concurrent_appends() {
+    const THREADS: usize = 4;
+    const PER_THREAD: usize = 40;
+
+    let temp = TempDir::new();
+    let store = EventStore::open(temp.path().join("state.db")).unwrap();
+    let mut rx = store.subscribe();
+    let mut handles = Vec::new();
+    for thread in 0..THREADS {
+        let store = store.clone();
+        handles.push(std::thread::spawn(move || {
+            for n in 0..PER_THREAD {
+                store
+                    .append(ref_updated(
+                        "refs/heads/main",
+                        None,
+                        Some(&format!("{thread:x}{n:04x}")),
+                    ))
+                    .unwrap();
+            }
+        }));
+    }
+    let total = THREADS * PER_THREAD;
+    let mut received = Vec::with_capacity(total);
+    for _ in 0..total {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("timed out waiting for broadcast event")
+            .expect("broadcast channel closed");
+        received.push(event.seq);
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+
+    let mut sorted = received.clone();
+    sorted.sort_unstable();
+    assert_eq!(
+        received, sorted,
+        "broadcast order must match strictly increasing seq order"
+    );
+}
+
 #[test]
 fn projection_updates_and_resync_returns_rows() {
     let temp = TempDir::new();
