@@ -7,6 +7,13 @@
 
 设计文档：[docs/superpowers/specs/2026-12-23-basaka-design.md](docs/superpowers/specs/2026-12-23-basaka-design.md)
 
+工程规格（v0.1）：
+- [DOMAIN_MODEL.md](docs/DOMAIN_MODEL.md)
+- [GIT_ENGINE_SPEC.md](docs/GIT_ENGINE_SPEC.md)
+- [EVENT_SPEC.md](docs/EVENT_SPEC.md)
+- [PLATFORM_COMPAT.md](docs/PLATFORM_COMPAT.md)
+- [MVP_SCOPE.md](docs/MVP_SCOPE.md)
+
 （状态：设计阶段，当前为设计文档 v3 初稿。）
 
 ## 许可证

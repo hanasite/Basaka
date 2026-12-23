@@ -2,6 +2,7 @@
 
 日期：2026-12-23
 状态：设计初稿（v3：在 v2 基础上修正 HEAD 归属、拆分 Conversation/Session/Run、补全 MergeGate 原子性、事件协议、安全与分阶段 MVP）
+v0.1 路线：最小闭环优先（Two Agents. Two Worktrees. One Git Canvas），分阶段工程规格与验收见 `docs/MVP_SCOPE.md` 及同目录 DOMAIN_MODEL / GIT_ENGINE_SPEC / EVENT_SPEC / PLATFORM_COMPAT；本文档第 4、15 节的分期以 MVP_SCOPE.md 为准。
 许可：Apache-2.0
 
 ## 1. 概述
@@ -126,6 +127,8 @@ Run     → Worktree（cwd）
   - Run 是一次进程尝试，承载运行状态机（崩溃/重启会新增 Run，不丢 Conversation）。
 - 子代理不作为 Conversation/Run 入库，运行时内部概念（可选在父 run 下可展开显示）。
 - 同一分支默认同时只能被一个 worktree 检出；detached HEAD 的 worktree 合法。
+- **Lane 是派生数据**：由 worktree / ref 计算得出，不是独立持久化实体；用户可覆盖显示配置（颜色、顺序、隐藏等），覆盖项可持久化。
+- **UI 术语**：界面上只出现"对话"与"运行中/已结束"；Session 与 Run 是内部概念，不直接暴露给用户。
 
 ## 6. 状态机
 
@@ -304,6 +307,7 @@ Core：`id` / `displayName` / `detect()`（是否安装、版本）、`buildLaun
 
 ### 12.3 冲突可视化与策略
 - 冲突时两条轨道虚线连接并高亮，侧栏列出冲突文件与 hunk。
+- 合并方式（MergeGate 用户选项）：merge commit（默认）/ fast-forward（允许时）/ squash；具体可用项由 git 状态决定并在 UI 说明。
 - 策略：
   - 手动：全部由人决定；
   - 半自动：AI 汇报冲突分析与建议，人审后由 AI 执行（v0.3）；
@@ -336,6 +340,10 @@ Core：`id` / `displayName` / `detect()`（是否安装、版本）、`buildLaun
 - 拖拽操作语义、半自动闸门交互形态。
 - 消息总线与任务层的接口边界（先定数据结构）。
 - Token 轮换与多客户端权限分级的必要性。
+- 目标分支被某 worktree 检出时，合并走 `git merge`（同步其工作区/index）还是要求目标未检出；引擎锁管不到用户在终端里手动执行的 git 命令，需靠 CAS + 文件监听刷新兜底（待实测）。
+- Windows 特有：长路径、CRLF、`index.lock` 行为、PTY 进程组/信号与子进程终止。
+- 边界仓库：空仓库（unborn HEAD）、submodule、bare repo、目标目录已存在。
+- 大仓库性能预算：5 万提交级 DAG 渲染、文件监听去抖与风暴抑制。
 
 ## 17. 风险
 
@@ -346,6 +354,9 @@ Core：`id` / `displayName` / `detect()`（是否安装、版本）、`buildLaun
 5. 合并原子性：快照校验 + 操作锁 + CAS + 恢复。
 6. 本地服务安全：loopback + token + Origin/Host 校验 + argv spawn。
 7. 开源分发成本、Rust 迭代成本（crate 边界切小，先测试后实现）。
+8. 并发来源不止引擎：用户终端里的 git 操作与引擎并行，锁只能覆盖引擎内部，需 CAS + 监听刷新。
+9. 跨平台差异（Windows 路径/换行/进程组）可能在后期才暴露，v0.1 就应在 Windows 上验证。
+10. 大仓库与边界仓库（unborn HEAD/submodule/bare）会先在真实用户仓库遇到，需早做容错。
 
 ## 18. 参考
 
