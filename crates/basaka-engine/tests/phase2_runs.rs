@@ -1101,6 +1101,279 @@ async fn conversation_profile_survives_projection_rebuild() {
     manager.stop_run(&run.id).await.unwrap();
 }
 
+async fn serve_hook_once(listener: tokio::net::TcpListener, manager: RunManager) -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (mut socket, _) = listener.accept().await.expect("accept hook connection");
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 1024];
+    let header_end = loop {
+        let n = socket.read(&mut tmp).await.unwrap_or(0);
+        if n == 0 {
+            panic!("hook connection closed before headers");
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let mut content_length = 0usize;
+    let mut token = String::new();
+    for line in head.lines() {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse().unwrap_or(0);
+            } else if name.eq_ignore_ascii_case("authorization") {
+                token = value
+                    .trim()
+                    .strip_prefix("Bearer ")
+                    .unwrap_or("")
+                    .to_string();
+            }
+        }
+    }
+    while buf.len() < header_end + content_length {
+        let n = socket.read(&mut tmp).await.unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    let body_end = (header_end + content_length).min(buf.len());
+    let body = String::from_utf8_lossy(&buf[header_end..body_end]).into_owned();
+    let (status, payload) = match manager.ingest_hook(&token, &body) {
+        Ok(result) => (
+            200,
+            format!(
+                "{{\"ok\":true,\"result\":{{\"run_id\":\"{}\",\"accepted_signals\":{}}}}}",
+                result.run_id, result.accepted_signals
+            ),
+        ),
+        Err(HookIngestError::Unauthorized) => (
+            401,
+            "{\"ok\":false,\"error\":{\"code\":\"UNAUTHORIZED\"}}".to_string(),
+        ),
+        Err(_) => (500, "{\"ok\":false}".to_string()),
+    };
+    let response = format!(
+        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    let _ = socket.write_all(response.as_bytes()).await;
+    let _ = socket.flush().await;
+    status
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn early_hook_at_spawn_is_accepted_and_binds_session() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let status_path = std::env::temp_dir().join(format!(
+        "basaka-early-hook-{}-{}.txt",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let status_str = status_path.to_string_lossy().into_owned();
+    let h = harness(
+        "early-hook",
+        &[
+            ("FAKE_AGENT_MODE", "hook-on-start"),
+            ("FAKE_AGENT_HOOK_STATUS_FILE", &status_str),
+        ],
+        |config, _| {
+            config.initial_hook_base_url = Some(format!("http://127.0.0.1:{}/hook", addr.port()));
+            // Widen the post-spawn / pre-insert window so the child's hook
+            // deterministically arrives while run.start is still in progress.
+            config.startup_delay = Some(Duration::from_millis(800));
+            config.transcript_poll_interval = None;
+            config.tick_interval = Duration::from_secs(3600);
+            config.stop_grace = Duration::from_millis(200);
+        },
+    );
+    let manager = h.manager.clone();
+    let hook_server = tokio::spawn(serve_hook_once(listener, manager));
+    let conversation = h
+        .manager
+        .create_conversation(ConversationKind::Top, None, None, None)
+        .unwrap();
+    let run = h.manager.start_run(&conversation.id).await.unwrap();
+    assert_eq!(run.state, RunState::Running);
+
+    let status_text = wait_for(
+        Duration::from_secs(10),
+        || {
+            std::fs::read_to_string(&status_path)
+                .ok()
+                .filter(|text| !text.trim().is_empty())
+        },
+        "early hook status file",
+    )
+    .await;
+    assert_eq!(status_text.trim(), "200", "early hook was not accepted");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), hook_server)
+            .await
+            .expect("hook server timeout")
+            .unwrap(),
+        200
+    );
+    let _ = std::fs::remove_file(&status_path);
+
+    let done = wait_for(
+        Duration::from_secs(10),
+        || {
+            let run = h.manager.get_run(&run.id).ok()??;
+            (run.state == RunState::WaitingForInput).then_some(run)
+        },
+        "waiting_for_input after early hook",
+    )
+    .await;
+    assert_eq!(done.state, RunState::WaitingForInput);
+    assert_eq!(
+        h.manager
+            .get_conversation(&conversation.id)
+            .unwrap()
+            .unwrap()
+            .provider_session_id
+            .as_deref(),
+        Some(FIXTURE_SESSION_ID)
+    );
+    let sessions = h.manager.list_sessions(Some(&conversation.id)).unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].provider_session_id, FIXTURE_SESSION_ID);
+
+    // Startup events precede the hook-driven transition.
+    let events = events_all(&h.manager);
+    let running_idx = events.iter().position(|event| {
+        matches!(
+            &event.payload,
+            EventPayload::RunStateChanged(p)
+                if p.run_id == run.id && p.state == RunState::Running
+        )
+    });
+    let waiting_idx = events.iter().position(|event| {
+        matches!(
+            &event.payload,
+            EventPayload::RunStateChanged(p)
+                if p.run_id == run.id && p.state == RunState::WaitingForInput
+        )
+    });
+    let running_idx = running_idx.expect("running transition");
+    let waiting_idx = waiting_idx.expect("waiting transition");
+    assert!(running_idx < waiting_idx);
+    assert!(events.iter().any(
+        |event| matches!(&event.payload, EventPayload::AgentStarted(p) if p.run_id == run.id)
+    ));
+
+    h.manager.stop_run(&run.id).await.unwrap();
+}
+
+#[tokio::test]
+async fn previous_run_hook_token_is_rejected_and_does_not_bind_next_run() {
+    let h = harness("token-stale", &[], |config, _| {
+        config.transcript_poll_interval = None;
+        config.stop_grace = Duration::from_millis(200);
+    });
+    let manager = &h.manager;
+    let conversation_a = manager
+        .create_conversation(ConversationKind::Top, None, None, None)
+        .unwrap();
+    let run_a = manager.start_run(&conversation_a.id).await.unwrap();
+    let env_a = read_env_file(&h.env_dir).await;
+    let token_a = env_a.get("BASAKA_HOOK_TOKEN").unwrap().clone();
+    manager.stop_run(&run_a.id).await.unwrap();
+
+    let conversation_b = manager
+        .create_conversation(ConversationKind::Top, None, None, None)
+        .unwrap();
+    let run_b = manager.start_run(&conversation_b.id).await.unwrap();
+    let env_b = wait_for(
+        Duration::from_secs(10),
+        || {
+            let text = std::fs::read_to_string(h.env_dir.join("env.txt")).ok()?;
+            if !text.contains("BASAKA_HOOK_TOKEN") {
+                return None;
+            }
+            let mut map = BTreeMap::new();
+            for line in text.lines() {
+                if let Some((key, value)) = line.split_once('=') {
+                    map.insert(key.to_string(), value.to_string());
+                }
+            }
+            (map.get("BASAKA_HOOK_TOKEN").map(String::as_str) != Some(token_a.as_str()))
+                .then_some(map)
+        },
+        "second hook token",
+    )
+    .await;
+    let token_b = env_b.get("BASAKA_HOOK_TOKEN").unwrap().clone();
+    assert_ne!(token_a, token_b);
+
+    assert_eq!(
+        manager
+            .ingest_hook(&token_a, SESSION_START_STARTUP)
+            .unwrap_err(),
+        HookIngestError::Unauthorized
+    );
+    assert_eq!(
+        manager
+            .get_conversation(&conversation_b.id)
+            .unwrap()
+            .unwrap()
+            .provider_session_id,
+        None
+    );
+
+    let ack = manager
+        .ingest_hook(&token_b, SESSION_START_STARTUP)
+        .unwrap();
+    assert_eq!(ack.run_id, run_b.id);
+    assert_eq!(
+        manager
+            .get_conversation(&conversation_b.id)
+            .unwrap()
+            .unwrap()
+            .provider_session_id
+            .as_deref(),
+        Some(FIXTURE_SESSION_ID)
+    );
+    manager.stop_run(&run_b.id).await.unwrap();
+}
+
+#[tokio::test]
+async fn hooks_unavailable_emits_initial_degraded() {
+    let h = harness("hooks-unavailable", &[], |config, _| {
+        config.initial_hook_base_url = None;
+        config.transcript_poll_interval = None;
+        config.tick_interval = Duration::from_secs(3600);
+        config.stop_grace = Duration::from_millis(200);
+    });
+    let manager = &h.manager;
+    let conversation = manager
+        .create_conversation(ConversationKind::Top, None, None, None)
+        .unwrap();
+    let run = manager.start_run(&conversation.id).await.unwrap();
+    let degraded = events_all(manager)
+        .into_iter()
+        .find_map(|event| match event.payload {
+            EventPayload::SessionObservationDegraded(payload) if payload.run_id == run.id => {
+                Some(payload)
+            }
+            _ => None,
+        })
+        .expect("initial degraded event");
+    assert_eq!(degraded.from, ObservationLevel::FullHook);
+    assert_eq!(degraded.reason, "hooks_unavailable");
+    assert_ne!(degraded.to, ObservationLevel::FullHook);
+    assert_eq!(run.observation, degraded.to);
+    assert_eq!(
+        manager.get_run(&run.id).unwrap().unwrap().observation,
+        degraded.to
+    );
+    manager.stop_run(&run.id).await.unwrap();
+}
+
 #[tokio::test]
 async fn default_silence_threshold_is_two_minutes() {
     assert_eq!(DEFAULT_SILENCE_THRESHOLD, Duration::from_secs(120));

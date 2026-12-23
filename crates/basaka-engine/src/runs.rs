@@ -88,6 +88,10 @@ pub struct RunManagerConfig {
     pub transcript_poll_interval: Option<Duration>,
     pub stop_grace: Duration,
     pub clock: Option<Arc<dyn Clock>>,
+    /// Test-only delay after PTY spawn and before the startup event appends,
+    /// used by the early-hook regression test to widen the startup window.
+    #[doc(hidden)]
+    pub startup_delay: Option<Duration>,
 }
 
 impl RunManagerConfig {
@@ -106,6 +110,7 @@ impl RunManagerConfig {
             transcript_poll_interval: Some(DEFAULT_TRANSCRIPT_POLL),
             stop_grace: DEFAULT_STOP_GRACE,
             clock: None,
+            startup_delay: None,
         }
     }
 }
@@ -745,6 +750,9 @@ impl RunManager {
         };
         let pid = spawned.session.pid();
         let _ = live_run.pty.set(spawned.session.clone());
+        if let Some(delay) = self.inner.config.startup_delay {
+            std::thread::sleep(delay);
+        }
 
         let startup: Result<()> = (|| {
             self.append_run_event(

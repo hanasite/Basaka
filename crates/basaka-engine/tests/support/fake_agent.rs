@@ -4,7 +4,7 @@
 //! environment variables to files configured through `FAKE_AGENT_*` env vars,
 //! and exposes a handful of input/exit modes. It is never used in production.
 
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -100,10 +100,49 @@ fn spawn_child_sleeper() -> Option<u32> {
     Some(child.id())
 }
 
+fn post_hook_status(url: &str, token: &str, body: &str) -> Option<u16> {
+    let rest = url.strip_prefix("http://")?;
+    let (authority, path) = match rest.find('/') {
+        Some(index) => (&rest[..index], &rest[index..]),
+        None => (rest, "/"),
+    };
+    let mut stream = std::net::TcpStream::connect(authority).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).ok()?;
+    stream.flush().ok()?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response).ok()?;
+    response
+        .lines()
+        .next()?
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     dump_startup(&args);
     let mode = env_var("FAKE_AGENT_MODE").unwrap_or_else(|| "interactive".to_string());
+
+    if mode == "hook-on-start" {
+        if let (Some(url), Some(token)) = (env_var("BASAKA_HOOK_URL"), env_var("BASAKA_HOOK_TOKEN"))
+        {
+            let body = r#"{"session_id":"e49465a1-2e15-4212-a0de-b621e8ac8158","hook_event_name":"SessionStart","source":"startup"}"#;
+            let status = post_hook_status(&url, &token, body).unwrap_or(0);
+            if let Some(path) = env_var("FAKE_AGENT_HOOK_STATUS_FILE") {
+                atomic_write(Path::new(&path), &status.to_string());
+            }
+        }
+        ready();
+        sleep_forever();
+    }
 
     if let Some(rest) = mode.strip_prefix("exit:") {
         let code: i32 = rest.parse().unwrap_or(0);
