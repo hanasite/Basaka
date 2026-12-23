@@ -36,7 +36,7 @@ Basaka 的切入点：把 git DAG 当作 agent 工作的共享时间线。轨道
 5. Agent 通信三种拓扑：1:1（含 1 对多特例）、1:多、全局；通知可由 hook 触发。
 6. 分层任务：人类对接 agent 拆解 → 分派到各分支 agent → 分支 agent 给自己挂子任务。
 7. 分支 diff 审阅 + 冲突决策，三档策略：手动 / 半自动（AI 汇报、人审 AI 操作）/ 全自动（仅限最上层单次会话或单次需求周期）。
-8. 多运行时兼容：至少 Claude Code 与 Codex 两个 adapter，统一内部事件模型。
+8. 多运行时兼容：v1 只做 Claude Code 一个完整 adapter（hook + transcript + PTY 兜底）；Codex 先只读验证，实测可用后接入；架构允许后续加 adapter。
 
 ### 非目标（v1 不做）
 - 不重造 agent，不做「智能体团队」框架（不引入 role/mailbox 运行时那套重设计）。
@@ -87,7 +87,7 @@ Basaka 的切入点：把 git DAG 当作 agent 工作的共享时间线。轨道
 
 - 技术栈（Tauri + Rust + 前端 vs Electron + TS）
 - v1 是「自主启动 agent」还是「附着到已有会话」，或两者都支持
-- 第一批 adapter 的优先级与 Codex 事件能力实测
+- 第一批 adapter 的优先级与 Codex 事件能力实测（v1 已定：CC 完整，Codex 只读验证）
 - 画布渲染方案
 - 合并闸门中「半自动」的具体交互形态
 
@@ -138,7 +138,8 @@ Basaka 的切入点：把 git DAG 当作 agent 工作的共享时间线。轨道
 
 - **统一内核事件模型**（最小词汇）：会话生命周期（started / exited）、状态（working / needs-you / idle / done / blocked）、消息投递回执、任务事件。所有 runtime 的输出都归一化成这套事件。
 - **适配器 = 声明式描述 + 可选能力插件**。必须实现的能力只有发现与启动；其余能力按 provider 实现并可缺省，产品 UI 按能力降级展示。
-- **能力分级**：完整观测（hooks + transcript）> 仅日志（transcript 轮询）> 仅终端（OSC/PTY 解析）> 仅启动。UI 必须如实标注当前会话的观测等级。
+- **能力分级**：完整观测（托管 hook）> 仅日志（transcript 轮询）> 仅终端（PTY 输出/标题解析）> 仅启动。UI 必须如实标注当前会话的观测等级。
+- **多通道采集 + 归一化 + 优先级裁决**（借鉴 Orca）：同一会话的状态可能来自多个通道，先归一化为统一事件，再按优先级裁决；高优先级通道沉默超时后由低优先级补位。
 
 ### 9.3 适配层接口草案（core + 可选 provider）
 Core（必需）：
@@ -147,9 +148,9 @@ Core（必需）：
 - `capabilities`：声明的能力集合。
 
 可选 provider：
-- `HookProvider`：向 worktree/用户配置写入 hook，统一回调到 `basaka hook <event>` shim（如 Claude Code 写 `.claude/settings.json`）。
+- `HookProvider`：向 worktree/用户配置写入 hook，统一回调到 `basaka hook <event>` shim（如 Claude Code 写 `.claude/settings.json`）。安装需记录归属、可卸载、可回滚，处理并发写锁与跨平台差异。
 - `TranscriptProvider`：定位 transcript 文件，增量解析为标准事件（按 session id 关联去重）。
-- `StatusProvider`：从 OSC 标题 / PTY 输出模式推断状态。
+- `StatusProvider`：从 PTY 输出/终端标题模式推断状态（粗粒度：working / idle / 退出）。
 - `Injector`：消息投递方式（stdin 键入 / hook 附加上下文 / MCP 工具收件箱 / 文件收件箱），声明投递语义与延迟。
 - `TaskProvider`：把运行时自带任务工具映射为标准任务事件。
 - `ResumeProvider`：按 session id 重启/恢复。
@@ -158,6 +159,22 @@ Core（必需）：
 - 标准用 JSON Schema 定义事件与接口（独立规范包），实现自由；不做跨进程 RPC 强制要求。
 - 为无 hook 的 runtime 提供"包装器/旁路"方案：`basaka wrap <agent>` 在 PTY 层拦截输出并推断事件，或监视 transcript 文件。
 - 提供一致性测试夹具：录制真实的 hook 事件 / transcript / PTY 字节流作回放测试，runtime 升级时快速发现解析失效。
+
+### 9.4 采集通道与 v1 范围（已定）
+采集通道分层（借鉴 Orca 的 `agent-hooks/README.md` 模型）：
+1. **托管 hook**（高优先级）：v1 只做 Claude Code 的 hook 安装器（写 `.claude/settings.json` 并回调本地 `basaka hook` shim）；Codex 的 hook/notify 先只读验证，实测可用后再接。
+2. **transcript 轮询**（次优先级）：Claude Code transcript 增量解析。
+3. **PTY/标题解析**（兜底）：仅 working/idle/退出等粗状态，用于手工启动或未装 hook 的会话。
+4. **OSC 7501（Program Status Protocol）**：v1 **只参考、不参与**。不实现对 OSC 7501 的应答或解析；后续需要时参考 Orca 及多家实现自行编写。
+5. **ACP / native chat**：v1 不做。
+
+裁决规则：hook 优先，沉默超时后由低优先级通道补位；不同通道的事件按会话 id 关联去重。v1 只铺 Claude Code 一个完整 adapter，不追求几十个 agent 的覆盖。
+
+### 9.5 Orca 适配层实现要点（供参考）
+- 两条主通道：托管 hook（安装器注册表 `managed-agent-hook-registry.ts`，各 agent 代码在 `src/main/<agent>/`，POST 到本地 hook server）与 OSC 7501（从 PTY 读出，Orca 应答 `?` 探测）；另有终端标题/PTY 解析兜底。
+- 所有 hook payload 经 `normalize-hook-payload.ts` 归一化，再由 `hook-precedence.ts` 裁决；`src/shared/agent-status/` 管理状态与子代理投影（`child-work/`）。
+- 按 agent 有三种集成形态：hooks/插件/扩展、ACP（`src/main/acp/acp-dialects/*`，JSON-RPC over stdio）、纯 PTY。
+- 测试靠录制夹具：hook 事件 jsonl、ACP 协议流 jsonl、脚本化假 CLI。
 
 ## 10. 参考
 
