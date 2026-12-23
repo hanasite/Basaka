@@ -20,7 +20,7 @@ use crate::repo::GitRepo;
 ///
 /// `worktree_path` may be any worktree (or the main checkout) of the repo.
 /// Read-only with respect to refs; `git merge-tree --write-tree` may write
-/// loose objects to the object database [待实测].
+/// loose objects to the object database [pending verification].
 pub fn preflight(
     worktree_path: &Path,
     source_ref: &str,
@@ -122,11 +122,12 @@ pub fn snapshot_digest(snapshot: &PreflightSnapshot) -> String {
 
 /// Parse `git merge-tree --write-tree <target> <source>` output.
 ///
-/// Observed on git 2.55.0 [待实测 for older 2.38+ versions]:
+/// Observed on git 2.55.0 [pending verification for older 2.38+ versions]:
 /// - exit 0: first line is the merged tree oid, no conflict entries;
 /// - exit 1: first line tree oid, then `<mode> <oid> <stage>\t<path>` lines,
 ///   a blank line, then messages such as `CONFLICT (content): Merge conflict
 ///   in <path>` or `CONFLICT (modify/delete): <path> deleted in ...`.
+///
 /// Any other exit code, or a first line that is not an oid, is a command
 /// failure.
 pub fn parse_merge_tree(stdout: &[u8], code: i32, stderr: &str) -> Result<MergeTreeResult> {
@@ -185,40 +186,24 @@ pub fn parse_merge_tree(stdout: &[u8], code: i32, stderr: &str) -> Result<MergeT
             continue;
         }
         let body = body.trim();
-        let explicit = if let Some(path) = body.strip_prefix("Merge conflict in ") {
-            Some(unquote_path(path.trim().as_bytes()))
-        } else {
-            [
-                " deleted in ",
-                " modified in ",
-                " added in ",
-                " renamed in ",
-                " is beyond a symbolic link",
-            ]
-            .iter()
-            .find_map(|marker| {
-                body.find(marker)
-                    .map(|idx| unquote_path(body[..idx].as_bytes()))
-            })
-        };
-        if let Some(path) = explicit {
-            if let Some(conflict) = conflicts.iter_mut().find(|c| c.path == path) {
-                if conflict.kind.is_none() {
-                    conflict.kind = Some(kind.to_string());
+        let mut matched = false;
+        if let Some(paths) = conflict_paths_for_message(kind, body) {
+            for path in paths {
+                if let Some(conflict) = conflicts.iter_mut().find(|c| c.path == path) {
+                    if conflict.kind.is_none() {
+                        conflict.kind = Some(kind.to_string());
+                    }
+                    matched = true;
                 }
-                continue;
-            }
-            if !path.is_empty() {
-                conflicts.push(ConflictFile {
-                    path,
-                    kind: Some(kind.to_string()),
-                });
-                continue;
             }
         }
-        for conflict in conflicts.iter_mut() {
-            if conflict.kind.is_none() && body.contains(conflict.path.as_str()) {
-                conflict.kind = Some(kind.to_string());
+        // Unknown message forms still tag stage entries named in the body;
+        // message-only paths are never added.
+        if !matched {
+            for conflict in conflicts.iter_mut() {
+                if conflict.kind.is_none() && body.contains(conflict.path.as_str()) {
+                    conflict.kind = Some(kind.to_string());
+                }
             }
         }
     }
@@ -244,6 +229,51 @@ pub fn parse_merge_tree(stdout: &[u8], code: i32, stderr: &str) -> Result<MergeT
             conflicts,
         })
     }
+}
+
+/// Candidate conflicted paths named by one `CONFLICT (<kind>): <body>` line.
+///
+/// Anchored forms observed on git 2.55.0:
+/// - `Merge conflict in <path>`
+/// - `CONFLICT (rename/delete): <old> renamed to <new> in <side>, but deleted in <other>.`
+/// - `CONFLICT (rename/rename): <old> renamed to <dest1> in <side1> and to <dest2> in <side2>.`
+/// - `<path> deleted|modified|added in ...`
+///
+/// Callers only apply these to paths already present in the stage entries.
+fn conflict_paths_for_message(kind: &str, body: &str) -> Option<Vec<String>> {
+    if let Some(path) = body.strip_prefix("Merge conflict in ") {
+        return Some(vec![unquote_path(path.trim().as_bytes())]);
+    }
+    if kind.starts_with("rename") {
+        if let Some(idx) = body.find(" renamed to ") {
+            let old = unquote_path(&body.as_bytes()[..idx]);
+            let rest = &body[idx + " renamed to ".len()..];
+            if let Some(and_idx) = rest.find(" and to ") {
+                let dest1 = rest[..and_idx].split(" in ").next().unwrap_or("").trim();
+                let rest2 = &rest[and_idx + " and to ".len()..];
+                let dest2 = rest2.split(" in ").next().unwrap_or("").trim();
+                return Some(vec![
+                    old,
+                    unquote_path(dest1.as_bytes()),
+                    unquote_path(dest2.as_bytes()),
+                ]);
+            }
+            let dest = rest.split(" in ").next().unwrap_or("").trim();
+            return Some(vec![old, unquote_path(dest.as_bytes())]);
+        }
+    }
+    for marker in [
+        " deleted in ",
+        " modified in ",
+        " added in ",
+        " renamed in ",
+        " is beyond a symbolic link",
+    ] {
+        if let Some(idx) = body.find(marker) {
+            return Some(vec![unquote_path(&body.as_bytes()[..idx])]);
+        }
+    }
+    None
 }
 
 fn open_repo(worktree_path: &Path) -> Result<GitRepo> {

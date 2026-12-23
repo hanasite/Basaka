@@ -61,3 +61,25 @@ fn missing_cwd_maps_to_io_not_git_not_found() {
     let err = GitCmd::new(&missing).run(&["status"]).err().unwrap();
     assert_eq!(err.code(), "IO");
 }
+
+#[test]
+fn run_with_input_pipes_stdin() {
+    let t = TestRepo::new();
+    let out = GitCmd::new(t.path())
+        .run_with_input(&["hash-object", "--stdin"], b"hello\n")
+        .unwrap();
+    assert_eq!(out.code, 0);
+    assert_eq!(
+        out.stdout_lossy().trim(),
+        "ce013625030ba8dba906f756967f9e9ca394464a"
+    );
+}
+
+#[test]
+fn run_with_input_reports_nonzero_exit() {
+    let t = TestRepo::uninitialized();
+    let out = GitCmd::new(t.path())
+        .run_with_input(&["not-a-git-command"], b"x\n")
+        .unwrap();
+    assert_ne!(out.code, 0);
+}

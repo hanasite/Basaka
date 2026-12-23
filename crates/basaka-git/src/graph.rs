@@ -19,8 +19,8 @@ impl GitRepo {
     /// Default tips: every ref (annotated tags peeled to their commit) plus
     /// every worktree HEAD commit, deduplicated in first-seen order.
     ///
-    /// [待实测] rev-list peels annotated tags itself; we pass the peeled
-    /// commit oid explicitly to keep tag objects out of the argv.
+    /// [pending verification] rev-list peels annotated tags itself; we pass
+    /// the peeled commit oid explicitly to keep tag objects out of the argv.
     pub fn all_tips(&self) -> Result<Vec<String>> {
         let mut seen = HashSet::new();
         let mut tips = Vec::new();
@@ -66,8 +66,8 @@ impl GitRepo {
 
     /// Commits reachable from `new_tips` but not from any `known_oids`.
     ///
-    /// Known commits act as exclusion boundaries (`--not`), so already loaded
-    /// ancestors are not returned again.
+    /// Revisions are fed to `git rev-list --stdin` (tips, then `--not`, then
+    /// known oids) so large known sets never hit the OS argv length limit.
     pub fn graph_incremental(
         &self,
         new_tips: &[String],
@@ -77,42 +77,70 @@ impl GitRepo {
         if limit == 0 || new_tips.is_empty() {
             return Ok(Vec::new());
         }
-        let mut args: Vec<String> = vec![
-            "rev-list".into(),
-            "--topo-order".into(),
-            "--parents".into(),
-            GRAPH_FORMAT.into(),
-            format!("--max-count={limit}"),
-        ];
-        push_tips(&mut args, new_tips)?;
+        let mut input = String::new();
+        for tip in new_tips {
+            validate_tip(tip)?;
+            input.push_str(tip);
+            input.push('\n');
+        }
         let mut known: Vec<&String> = known_oids
             .iter()
             .filter(|oid| !oid.is_empty() && !oid.starts_with('-'))
             .collect();
         known.sort();
         if !known.is_empty() {
-            args.push("--not".into());
+            input.push_str("--not\n");
             for oid in known {
-                args.push(oid.clone());
+                input.push_str(oid);
+                input.push('\n');
             }
         }
-        self.run_graph(&args)
+        let max_count = format!("--max-count={limit}");
+        let args = [
+            "rev-list",
+            "--topo-order",
+            "--parents",
+            GRAPH_FORMAT,
+            max_count.as_str(),
+            "--stdin",
+        ];
+        let out = ensure_ok(self.cmd().run_with_input(&args, input.as_bytes())?)?;
+        self.finish_graph(&out.stdout)
     }
 
     fn run_graph(&self, args: &[String]) -> Result<Vec<CommitInfo>> {
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let out = self.cmd().run_checked(&refs)?;
-        let mut commits = parse_graph_output(&out.stdout)?;
+        self.finish_graph(&out.stdout)
+    }
+
+    fn finish_graph(&self, stdout: &[u8]) -> Result<Vec<CommitInfo>> {
+        let mut commits = parse_graph_output(stdout)?;
         attach_refs(&mut commits, &self.list_refs()?);
         Ok(commits)
     }
 }
 
+fn ensure_ok(out: crate::cmd::CmdOutput) -> Result<crate::cmd::CmdOutput> {
+    if out.code != 0 {
+        return Err(BasakaError::CommandFailed {
+            code: out.code,
+            stderr: out.stderr.trim().to_string(),
+        });
+    }
+    Ok(out)
+}
+
+fn validate_tip(tip: &str) -> Result<()> {
+    if tip.is_empty() || tip.starts_with('-') {
+        return Err(BasakaError::Internal(format!("invalid graph tip: {tip:?}")));
+    }
+    Ok(())
+}
+
 fn push_tips(args: &mut Vec<String>, tips: &[String]) -> Result<()> {
     for tip in tips {
-        if tip.is_empty() || tip.starts_with('-') {
-            return Err(BasakaError::Internal(format!("invalid graph tip: {tip:?}")));
-        }
+        validate_tip(tip)?;
         args.push(tip.clone());
     }
     Ok(())
@@ -124,8 +152,8 @@ fn push_tips(args: &mut Vec<String>, tips: &[String]) -> Result<()> {
 /// like a header cannot collide because it starts with the oid hex, not
 /// `commit `.
 ///
-/// [待实测] `%s` maps embedded newlines to spaces and never contains NUL,
-/// so one commit fits on one line.
+/// [pending verification] `%s` maps embedded newlines to spaces and never
+/// contains NUL, so one commit fits on one line.
 pub fn parse_graph_output(stdout: &[u8]) -> Result<Vec<CommitInfo>> {
     let mut commits = Vec::new();
     for raw_line in stdout.split(|&b| b == b'\n') {

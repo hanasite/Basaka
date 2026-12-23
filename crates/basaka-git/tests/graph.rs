@@ -1,6 +1,8 @@
 mod common;
 
 use std::collections::HashSet;
+use std::io::Write;
+use std::process::{Command, Stdio};
 
 use basaka_core::worktree::{WorktreeBranch, WorktreeCreateSpec};
 use basaka_git::open;
@@ -75,26 +77,34 @@ fn graph_page_paginates_with_skip_and_limit() {
     let repo = open(t.path()).unwrap();
     let newest_first: Vec<String> = oids.iter().rev().cloned().collect();
 
-    let page1 = repo.graph_page(&[oids[4].clone()], 2, 0).unwrap();
+    let page1 = repo
+        .graph_page(std::slice::from_ref(&oids[4]), 2, 0)
+        .unwrap();
     assert_eq!(
         page1.iter().map(|c| c.oid.clone()).collect::<Vec<_>>(),
         newest_first[0..2].to_vec()
     );
-    let page2 = repo.graph_page(&[oids[4].clone()], 2, 2).unwrap();
+    let page2 = repo
+        .graph_page(std::slice::from_ref(&oids[4]), 2, 2)
+        .unwrap();
     assert_eq!(
         page2.iter().map(|c| c.oid.clone()).collect::<Vec<_>>(),
         newest_first[2..4].to_vec()
     );
-    let page3 = repo.graph_page(&[oids[4].clone()], 2, 4).unwrap();
+    let page3 = repo
+        .graph_page(std::slice::from_ref(&oids[4]), 2, 4)
+        .unwrap();
     assert_eq!(
         page3.iter().map(|c| c.oid.clone()).collect::<Vec<_>>(),
         newest_first[4..5].to_vec()
     );
-    let page4 = repo.graph_page(&[oids[4].clone()], 2, 6).unwrap();
+    let page4 = repo
+        .graph_page(std::slice::from_ref(&oids[4]), 2, 6)
+        .unwrap();
     assert!(page4.is_empty());
 
     assert!(repo
-        .graph_page(&[oids[4].clone()], 0, 0)
+        .graph_page(std::slice::from_ref(&oids[4]), 0, 0)
         .unwrap()
         .is_empty());
     assert!(repo.graph_page(&[], 10, 0).unwrap().is_empty());
@@ -112,12 +122,16 @@ fn graph_incremental_returns_only_new_commits() {
     assert_eq!(known.len(), 2);
 
     // Nothing new yet.
-    let empty = repo.graph_incremental(&[c2.clone()], &known, 100).unwrap();
+    let empty = repo
+        .graph_incremental(std::slice::from_ref(&c2), &known, 100)
+        .unwrap();
     assert!(empty.is_empty());
 
     let c3 = t.commit_file("c.txt", "c\n", "three");
     let c4 = t.commit_file("d.txt", "d\n", "four");
-    let incremental = repo.graph_incremental(&[c4.clone()], &known, 100).unwrap();
+    let incremental = repo
+        .graph_incremental(std::slice::from_ref(&c4), &known, 100)
+        .unwrap();
     assert_eq!(
         incremental
             .iter()
@@ -132,12 +146,12 @@ fn graph_incremental_returns_only_new_commits() {
     known2.insert(c3.clone());
     known2.insert(c4.clone());
     assert!(repo
-        .graph_incremental(&[c4.clone()], &known2, 100)
+        .graph_incremental(std::slice::from_ref(&c4), &known2, 100)
         .unwrap()
         .is_empty());
     assert!(repo.graph_incremental(&[], &known, 100).unwrap().is_empty());
     assert!(repo
-        .graph_incremental(&[c4.clone()], &known, 0)
+        .graph_incremental(std::slice::from_ref(&c4), &known, 0)
         .unwrap()
         .is_empty());
     let _ = c1;
@@ -189,4 +203,67 @@ fn graph_rejects_option_like_tip() {
     let repo = open(t.path()).unwrap();
     let err = repo.graph_page(&["--all".to_string()], 10, 0).unwrap_err();
     assert_eq!(err.code(), "INTERNAL");
+}
+
+#[test]
+fn graph_incremental_handles_more_than_700_known_oids() {
+    let t = TestRepo::new();
+    let total = 900usize;
+    let mut stream = String::new();
+    for i in 0..total {
+        let msg = format!("c{i}");
+        stream.push_str("commit refs/heads/main\n");
+        stream.push_str(&format!(
+            "committer A <a@e> {} +0000\n",
+            1_700_000_000 + i as i64
+        ));
+        stream.push_str(&format!("data {}\n{}\n", msg.len(), msg));
+    }
+    let mut child = Command::new("git")
+        .args(["fast-import", "--quiet"])
+        .current_dir(t.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stream.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "fast-import failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let rev_list = t.git_ok(&["rev-list", "refs/heads/main"]);
+    let oids: Vec<String> = rev_list.lines().map(str::to_string).collect();
+    assert_eq!(oids.len(), total);
+
+    let repo = open(t.path()).unwrap();
+
+    // Only the head is new; ~900 known oids must arrive via stdin, not argv.
+    let known: HashSet<String> = oids[1..].iter().cloned().collect();
+    assert!(known.len() > 700);
+    let commits = repo
+        .graph_incremental(std::slice::from_ref(&oids[0]), &known, 10)
+        .unwrap();
+    assert_eq!(commits.len(), 1);
+    assert_eq!(commits[0].oid, oids[0]);
+    assert_eq!(commits[0].parents, vec![oids[1].clone()]);
+
+    // Top 5 commits new, still with >700 known oids.
+    let known_more: HashSet<String> = oids[5..].iter().cloned().collect();
+    assert!(known_more.len() > 700);
+    let commits = repo
+        .graph_incremental(std::slice::from_ref(&oids[0]), &known_more, 10)
+        .unwrap();
+    assert_eq!(
+        commits.iter().map(|c| c.oid.clone()).collect::<Vec<_>>(),
+        oids[0..5].to_vec()
+    );
 }

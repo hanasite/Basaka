@@ -3,7 +3,7 @@
 //! Every invocation uses an argv array (never a shell) and a fixed environment
 //! so output stays parseable and git never prompts interactively.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -53,6 +53,32 @@ impl GitCmd {
 
     /// Run `git <args>` and return the exit code and captured output.
     pub fn run(&self, args: &[&str]) -> Result<CmdOutput> {
+        self.run_with_stdin(args, None)
+    }
+
+    /// Run `git <args>`, writing `input` to stdin (closed on completion).
+    ///
+    /// The input is written from a detached thread so large payloads cannot
+    /// deadlock against git's stdout/stderr pipes; a git that exits early
+    /// yields a broken pipe, which is ignored.
+    pub fn run_with_input(&self, args: &[&str], input: &[u8]) -> Result<CmdOutput> {
+        self.run_with_stdin(args, Some(input))
+    }
+
+    /// Like [`GitCmd::run`], but maps a non-zero exit to
+    /// [`BasakaError::CommandFailed`].
+    pub fn run_checked(&self, args: &[&str]) -> Result<CmdOutput> {
+        let out = self.run(args)?;
+        if out.code != 0 {
+            return Err(BasakaError::CommandFailed {
+                code: out.code,
+                stderr: out.stderr.trim().to_string(),
+            });
+        }
+        Ok(out)
+    }
+
+    fn run_with_stdin(&self, args: &[&str], input: Option<&[u8]>) -> Result<CmdOutput> {
         if !self.cwd.is_dir() {
             return Err(BasakaError::Io(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -67,11 +93,24 @@ impl GitCmd {
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("LC_ALL", "C")
             .env("LANG", "C")
-            .stdin(Stdio::null())
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
         let mut child = command.spawn().map_err(map_spawn_error)?;
+
+        if let Some(bytes) = input {
+            if let Some(mut stdin) = child.stdin.take() {
+                let data = bytes.to_vec();
+                std::thread::spawn(move || {
+                    let _ = stdin.write_all(&data);
+                });
+            }
+        }
 
         match self.timeout {
             None => {
@@ -84,19 +123,6 @@ impl GitCmd {
             }
             Some(timeout) => self.run_with_timeout(&mut child, timeout),
         }
-    }
-
-    /// Like [`GitCmd::run`], but maps a non-zero exit to
-    /// [`BasakaError::CommandFailed`].
-    pub fn run_checked(&self, args: &[&str]) -> Result<CmdOutput> {
-        let out = self.run(args)?;
-        if out.code != 0 {
-            return Err(BasakaError::CommandFailed {
-                code: out.code,
-                stderr: out.stderr.trim().to_string(),
-            });
-        }
-        Ok(out)
     }
 
     fn run_with_timeout(

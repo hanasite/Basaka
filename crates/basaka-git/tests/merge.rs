@@ -275,3 +275,93 @@ fn preflight_rejects_unknown_ref() {
     .unwrap_err();
     assert_eq!(err.code(), "COMMAND_FAILED");
 }
+
+fn rename_delete_case(rename_in_source: bool) -> basaka_core::merge::MergeTreeResult {
+    let t = TestRepo::new();
+    t.commit_file("r.txt", "x\n", "base");
+    t.git_ok(&["checkout", "-q", "-b", "side"]);
+    if rename_in_source {
+        t.git_ok(&["mv", "r.txt", "r2.txt"]);
+        t.git_ok(&["commit", "-q", "-m", "side rename"]);
+        t.git_ok(&["checkout", "-q", "main"]);
+        t.git_ok(&["rm", "-q", "r.txt"]);
+        t.git_ok(&["commit", "-q", "-m", "main delete"]);
+    } else {
+        t.git_ok(&["rm", "-q", "r.txt"]);
+        t.git_ok(&["commit", "-q", "-m", "side delete"]);
+        t.git_ok(&["checkout", "-q", "main"]);
+        t.git_ok(&["mv", "r.txt", "r2.txt"]);
+        t.git_ok(&["commit", "-q", "-m", "main rename"]);
+    }
+    let snapshot = preflight(
+        t.path(),
+        "refs/heads/side",
+        "refs/heads/main",
+        MergeStrategy::MergeCommit,
+    )
+    .unwrap();
+    assert!(!snapshot.merge_tree.clean);
+    snapshot.merge_tree
+}
+
+#[test]
+fn preflight_rename_delete_conflict_both_directions() {
+    for rename_in_source in [true, false] {
+        let result = rename_delete_case(rename_in_source);
+        assert_eq!(
+            result.conflicts,
+            vec![basaka_core::merge::ConflictFile {
+                path: "r2.txt".into(),
+                kind: Some("rename/delete".into()),
+            }],
+            "rename_in_source={rename_in_source}"
+        );
+    }
+}
+
+fn rename_rename_case(
+    side_renames_to: &str,
+    main_renames_to: &str,
+) -> Vec<(String, Option<String>)> {
+    let t = TestRepo::new();
+    t.commit_file("o.txt", "y\n", "base");
+    t.git_ok(&["checkout", "-q", "-b", "side"]);
+    t.git_ok(&["mv", "o.txt", side_renames_to]);
+    t.git_ok(&["commit", "-q", "-m", "side rename"]);
+    t.git_ok(&["checkout", "-q", "main"]);
+    t.git_ok(&["mv", "o.txt", main_renames_to]);
+    t.git_ok(&["commit", "-q", "-m", "main rename"]);
+    let snapshot = preflight(
+        t.path(),
+        "refs/heads/side",
+        "refs/heads/main",
+        MergeStrategy::MergeCommit,
+    )
+    .unwrap();
+    assert!(!snapshot.merge_tree.clean);
+    snapshot
+        .merge_tree
+        .conflicts
+        .into_iter()
+        .map(|c| (c.path, c.kind))
+        .collect()
+}
+
+#[test]
+fn preflight_rename_rename_conflict_assigns_only_stage_paths() {
+    for (side_to, main_to) in [("o2.txt", "o3.txt"), ("o3.txt", "o2.txt")] {
+        let conflicts = rename_rename_case(side_to, main_to);
+        let paths: Vec<&str> = conflicts.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(paths.len(), 3, "conflicts: {conflicts:?}");
+        let mut sorted = paths.clone();
+        sorted.sort();
+        assert_eq!(sorted, vec!["o.txt", "o2.txt", "o3.txt"]);
+        for (path, kind) in &conflicts {
+            assert_eq!(
+                kind.as_deref(),
+                Some("rename/rename"),
+                "path {path} in side_to={side_to} main_to={main_to}"
+            );
+        }
+    }
+}

@@ -232,3 +232,51 @@ fn diff_branch_uses_three_dot_merge_base() {
     assert_eq!(paths(&diffs), vec!["base.txt", "feat.txt"]);
     assert!(!paths(&diffs).contains(&"main-only.txt".to_string()));
 }
+
+#[test]
+fn diff_commit_paths_with_spaces_ignore_git_tab_suffix() {
+    let t = TestRepo::new();
+    t.commit_file("sp ace.txt", "a\nb\n", "init");
+    t.write_file("sp ace.txt", "a\nc\n");
+    t.git_ok(&["add", "--", "sp ace.txt"]);
+    t.git_ok(&["commit", "-q", "-m", "modify spaced"]);
+    let modified = t.head_oid();
+
+    let repo = open(t.path()).unwrap();
+    let diffs = repo.diff_commit(&modified).unwrap();
+    assert_eq!(diffs.len(), 1);
+    assert_eq!(diffs[0].path, "sp ace.txt");
+    assert_eq!(diffs[0].old_path, None);
+    assert_eq!(diffs[0].hunks.len(), 1);
+    assert_eq!(diffs[0].hunks[0].lines[0].text, "a");
+
+    // Rename from a spaced path to another spaced path, with content change.
+    t.git_ok(&["mv", "sp ace.txt", "new name.txt"]);
+    t.write_file("new name.txt", "a\nd\n");
+    t.git_ok(&["add", "--", "new name.txt"]);
+    t.git_ok(&["commit", "-q", "-m", "rename spaced"]);
+    let renamed = t.head_oid();
+
+    let diffs = repo.diff_commit(&renamed).unwrap();
+    assert_eq!(diffs.len(), 1);
+    assert_eq!(diffs[0].path, "new name.txt");
+    assert_eq!(diffs[0].old_path.as_deref(), Some("sp ace.txt"));
+    assert_eq!(diffs[0].hunks.len(), 1);
+    assert_eq!(diffs[0].hunks[0].lines[1].text, "c");
+    assert_eq!(diffs[0].hunks[0].lines[2].text, "d");
+}
+
+#[test]
+fn diff_worktree_paths_with_spaces() {
+    let t = TestRepo::new();
+    t.commit_file("sp ace.txt", "a\n", "init");
+    t.write_file("sp ace.txt", "b\n");
+    t.write_file("un tracked.txt", "u\n");
+
+    let unstaged = diff_worktree(t.path(), DiffScope::Unstaged).unwrap();
+    assert_eq!(paths(&unstaged), vec!["sp ace.txt"]);
+
+    let all = diff_worktree(t.path(), DiffScope::All).unwrap();
+    assert_eq!(paths(&all), vec!["sp ace.txt", "un tracked.txt"]);
+    assert_eq!(all[1].hunks[0].lines[0].text, "u");
+}

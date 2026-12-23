@@ -143,8 +143,9 @@ pub fn diff_branch(worktree_path: &Path, base: &str, branch: &str) -> Result<Vec
 /// markers (`Binary files ... differ` and `GIT binary patch`), and the
 /// `\ No newline at end of file` marker (left out of `lines`).
 ///
-/// [待实测] line content keeps any trailing `\r`; git emits LF line endings
-/// regardless of `core.eol`, but CRLF file content keeps its `\r`.
+/// [pending verification] line content keeps any trailing `\r`; git emits LF
+/// line endings regardless of `core.eol`, but CRLF file content keeps its
+/// `\r`.
 pub fn parse_patch(stdout: &[u8]) -> Result<Vec<FileDiff>> {
     let lines: Vec<&[u8]> = stdout.split(|&b| b == b'\n').collect();
     let mut files = Vec::new();
@@ -196,7 +197,10 @@ pub fn parse_patch(stdout: &[u8]) -> Result<Vec<FileDiff>> {
                 continue;
             }
             if line.starts_with(b"--- ") {
-                let raw = &line[4..];
+                // git appends a tab after paths containing spaces; a real tab
+                // in a path is C-quoted by git, so an unquoted trailing tab is
+                // always that disambiguating suffix.
+                let raw = trim_trailing_tab(&line[4..]);
                 old_header = if raw == b"/dev/null" {
                     None
                 } else {
@@ -206,7 +210,7 @@ pub fn parse_patch(stdout: &[u8]) -> Result<Vec<FileDiff>> {
                 continue;
             }
             if line.starts_with(b"+++ ") {
-                let raw = &line[4..];
+                let raw = trim_trailing_tab(&line[4..]);
                 if raw != b"/dev/null" {
                     let new_path = strip_path_prefix(raw, b"b/");
                     if let Some(old_path) = old_header.clone() {
@@ -269,7 +273,8 @@ fn run_patch(cmd: &GitCmd, args: &[String]) -> Result<Vec<FileDiff>> {
 /// Hash of the empty tree in this repository's object format.
 ///
 /// `GitCmd` runs git with stdin closed, so `--stdin` hashes zero bytes.
-/// [待实测] works for SHA-256 repositories without hardcoding the oid.
+/// [pending verification] works for SHA-256 repositories without hardcoding
+/// the oid.
 fn empty_tree_oid(cmd: &GitCmd) -> Result<String> {
     let out = cmd.run_checked(&["hash-object", "-t", "tree", "--stdin"])?;
     crate::graph::single_line(&out.stdout, "hash-object empty tree")
@@ -473,6 +478,13 @@ fn trim_cr(line: &[u8]) -> &[u8] {
     }
 }
 
+fn trim_trailing_tab(raw: &[u8]) -> &[u8] {
+    match raw.last() {
+        Some(b'\t') => &raw[..raw.len() - 1],
+        _ => raw,
+    }
+}
+
 fn strip_prefix_owned(path: &str, prefix: &str) -> String {
     path.strip_prefix(prefix).unwrap_or(path).to_string()
 }
@@ -652,7 +664,7 @@ mod tests {
 
     #[test]
     fn unquotes_octal_and_escapes() {
-        assert_eq!(unquote_path(b"\"a/\\303\\274.txt\""), "a/ü.txt");
+        assert_eq!(unquote_path(b"\"a/\\303\\274.txt\""), "a/\u{fc}.txt");
         assert_eq!(unquote_path(b"plain/path.txt"), "plain/path.txt");
     }
 
