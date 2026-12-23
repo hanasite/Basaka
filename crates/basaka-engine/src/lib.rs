@@ -42,7 +42,7 @@ pub use pty::{
     spawn_pty, OutputRing, OutputSnapshot, PtyExit, PtySession, PtySpawnSpec, SpawnedPty,
     DEFAULT_COLS, DEFAULT_ROWS, OUTPUT_RING_BYTES,
 };
-pub use runs::{AttachResult, HookIngestResult, RunManager, RunManagerConfig};
+pub use runs::{AttachResult, HookIngestResult, ProfileSummary, RunManager, RunManagerConfig};
 pub use server::{
     load_or_create_token, resolve_token_file, start_server, RunningServer, DEFAULT_EVENT_LIMIT,
     MAX_EVENT_LIMIT,

@@ -14,7 +14,7 @@ use basaka_core::event::{
     WorktreeDirtyChangedPayload, WorktreeHeadChangedPayload, WorktreeRemovedPayload,
 };
 use basaka_core::git::{CommitInfo, RefEntry, RefKind};
-use basaka_core::lane::{worktree_lane_key, worktree_ref_lane_key};
+use basaka_core::lane::{derive_lanes, worktree_lane_key, worktree_ref_lane_key, Lane};
 use basaka_core::worktree::{
     HeadState, RepositoryInfo, ScanResult, ScanTrigger, WorktreeCreateSpec, WorktreeInfo,
 };
@@ -923,6 +923,23 @@ impl RepoService {
     pub async fn worktree_list(&self) -> Result<Vec<WorktreeInfo>> {
         self.run_blocking(|service| service.inner.repo.list_worktrees())
             .await
+    }
+
+    /// Derived lanes for the open repository: worktrees and local branches
+    /// combined with persisted display overrides.
+    pub async fn lanes_list(&self) -> Result<Vec<Lane>> {
+        let refs = self.refs_list().await?;
+        let worktrees = self.worktree_list().await?;
+        let service = self.clone();
+        let configs = tokio::task::spawn_blocking(move || {
+            service
+                .inner
+                .store
+                .lane_display_configs(&service.inner.repo_id)
+        })
+        .await
+        .map_err(join_err)??;
+        Ok(derive_lanes(self.repo_id(), &worktrees, &refs, &configs))
     }
 
     /// Combined status snapshot for the `status.get` RPC.

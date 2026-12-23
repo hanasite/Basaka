@@ -21,6 +21,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use basaka_core::agent::ConversationKind;
+use basaka_core::lane::LaneDisplayConfig;
 use basaka_core::merge::MergeStrategy;
 use basaka_core::worktree::{ScanTrigger, WorktreeBranch, WorktreeCreateSpec};
 use basaka_core::{BasakaError, Result};
@@ -544,6 +545,76 @@ async fn dispatch(
                 .await
                 .map_err(RpcCallError::basaka)?;
             to_value(&worktrees)
+        }
+        "lanes.list" => {
+            let params = parse_params::<RepoParams<EmptyParams>>(params)?;
+            let service = require_service(state).await?;
+            check_repo_id(&service, params.repo_id.as_deref())?;
+            let lanes = service.lanes_list().await.map_err(RpcCallError::basaka)?;
+            to_value(&lanes)
+        }
+        "lane.display_set" => {
+            #[derive(Deserialize)]
+            struct Params {
+                key: String,
+                #[serde(default)]
+                title: Option<String>,
+                #[serde(default)]
+                color: Option<String>,
+                #[serde(default)]
+                order: Option<i32>,
+                #[serde(default)]
+                hidden: bool,
+            }
+            let params = parse_params::<RepoParams<Params>>(params)?;
+            let service = require_service(state).await?;
+            check_repo_id(&service, params.repo_id.as_deref())?;
+            if params.params.key.trim().is_empty() {
+                return Err(RpcCallError::bad("INVALID_PARAMS", "key must not be empty"));
+            }
+            let config = LaneDisplayConfig {
+                key: params.params.key,
+                title: params.params.title,
+                color: params.params.color,
+                order: params.params.order,
+                hidden: params.params.hidden,
+            };
+            let persisted = config.clone();
+            service
+                .run_blocking(move |service| {
+                    service
+                        .store()
+                        .set_lane_display(service.repo_id(), &persisted)
+                })
+                .await
+                .map_err(RpcCallError::basaka)?;
+            to_value(&config)
+        }
+        "lane.display_clear" => {
+            #[derive(Deserialize)]
+            struct Params {
+                key: String,
+            }
+            let params = parse_params::<RepoParams<Params>>(params)?;
+            let service = require_service(state).await?;
+            check_repo_id(&service, params.repo_id.as_deref())?;
+            if params.params.key.trim().is_empty() {
+                return Err(RpcCallError::bad("INVALID_PARAMS", "key must not be empty"));
+            }
+            let key = params.params.key;
+            service
+                .run_blocking(move |service| {
+                    service.store().remove_lane_display(service.repo_id(), &key)
+                })
+                .await
+                .map_err(RpcCallError::basaka)?;
+            Ok(json!({ "cleared": true }))
+        }
+        "profiles.list" => {
+            let params = parse_params::<RepoParams<EmptyParams>>(params)?;
+            let service = require_service(state).await?;
+            check_repo_id(&service, params.repo_id.as_deref())?;
+            to_value(&service.run_manager().list_profiles())
         }
         "worktree.create" => {
             #[derive(Deserialize)]

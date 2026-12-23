@@ -149,6 +149,17 @@ pub struct AttachResult {
     pub truncated: bool,
 }
 
+/// Public launch-profile metadata for `profiles.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct ProfileSummary {
+    pub id: String,
+    pub provider_id: String,
+    pub model: Option<String>,
+    pub isolation: Option<IsolationMode>,
+    pub is_default: bool,
+}
+
 #[derive(Clone)]
 pub struct RunManager {
     inner: Arc<Inner>,
@@ -692,6 +703,35 @@ impl RunManager {
 
     fn is_live(&self, run_id: &str) -> bool {
         lock_unpoisoned(&self.inner.live).contains_key(run_id)
+    }
+
+    /// Public summary of a launch profile for `profiles.list`; never
+    /// includes env values or extra args.
+    pub fn list_profiles(&self) -> Vec<ProfileSummary> {
+        let mut summaries: Vec<ProfileSummary> = Vec::new();
+        let mut has_default = false;
+        for (id, profile) in &self.inner.config.profiles {
+            let is_default = id == DEFAULT_CONVERSATION_PROFILE;
+            has_default |= is_default;
+            summaries.push(ProfileSummary {
+                id: id.clone(),
+                provider_id: profile.provider_id.clone(),
+                model: profile.model.clone(),
+                isolation: profile.isolation,
+                is_default,
+            });
+        }
+        if !has_default {
+            summaries.push(ProfileSummary {
+                id: DEFAULT_CONVERSATION_PROFILE.to_string(),
+                provider_id: "claude".to_string(),
+                model: None,
+                isolation: None,
+                is_default: true,
+            });
+        }
+        summaries.sort_by(|a, b| b.is_default.cmp(&a.is_default).then_with(|| a.id.cmp(&b.id)));
+        summaries
     }
 
     fn resolve_profile(&self, profile_id: &str, provider_id: &str) -> Result<AgentProfile> {
