@@ -21,7 +21,7 @@ controller 填写结果（`见 PHASE5_NOTES`）。
 | G7 | 边界仓库回归（PLATFORM_COMPAT §8 全表） | `cargo test -p basaka-engine --test phase5_boundaries` | `[x]` 10 passed | 2026-12-24 | `PHASE5_NOTES.md` §4 |
 | G8 | 崩溃 / 孤儿 / 进程树清理 | `cargo test -p basaka-engine --test phase5_crash` | `[x]` 3 passed | 2026-12-24 | `PHASE5_NOTES.md` §4 |
 | G9 | 外部并发 git 操作 fuzz | `cargo test -p basaka-engine --test phase5_fuzz` | `[x]` 1 passed（`FUZZ_OK ops=40`） | 2026-12-24 | `PHASE5_NOTES.md` §4 |
-| G10 | 1h 浸泡（8h 等效）：零崩溃、零事件丢失、零状态漂移 | `BASAKA_SOAK_SECONDS=3600 cargo test -p basaka-engine --test phase5_soak -- --ignored --nocapture` | `见 PHASE5_NOTES` | 2026-12-24 | `PHASE5_NOTES.md` §5（`SOAK_OK` 行） |
+| G10 | 1h 浸泡（8h 等效）：零崩溃、零事件丢失、零状态漂移 | `BASAKA_SOAK_SECONDS=3600 cargo test -p basaka-engine --test phase5_soak -- --ignored --nocapture` | `[x]` 通过：events=5068 / commits=714 / pongs=1904 / max_gap=0 / RSS 18.0→20.7 MB（3606 s） | 2026-12-24 | `PHASE5_NOTES.md` §5 |
 | G11 | 主场景 E2E（MVP_SCOPE 验收步骤 1–8） | `pnpm web:test:integration`（`main-scenario.e2e.test.ts`） | `[x]` 8 tests passed | 2026-12-24 | `PHASE5_NOTES.md` §5 |
 | G12 | 安装包构建（NSIS） | `pnpm web:build && pnpm --filter @basaka/desktop tauri build` | `[x]` 见 §3 | 2026-12-24 | `PHASE5_NOTES.md` §2 |
 | G13 | 安装包静默安装 / 启动 / 卸载冒烟 | 见 §3 | `[x]` 本机结果见 §3 | 2026-12-24 | `PHASE5_NOTES.md` §2 |
@@ -94,7 +94,7 @@ v0.1.0 **不签代码签名证书**（无可用证书/HSM）。影响：
 
 ## 6. 发布步骤（controller）
 
-1. 确认 §1 全部门禁绿色、`docs/PHASE5_NOTES.md` 中的 `SOAK_OK` 已填入。
+1. 确认 §1 全部门禁绿色、`docs/PHASE5_NOTES.md` 中的 `SOAK_OK` 已填入（G1–G14 已完成）。
 2. `git tag -a v0.1.0 -m "Basaka v0.1.0"` 并 `git push origin main v0.1.0`。
 3. `gh release create v0.1.0 <安装包> --title "Basaka v0.1.0" --notes-file docs/RELEASE_NOTES_v0.1.0.md`
    （附上 sha256 与大小）。

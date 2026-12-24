@@ -102,6 +102,12 @@ basaka-engine --repo <仓库路径> --port 19876
 - **单仓库窗口**；50k 提交规模的前端渲染性能未基准测试；真实 Claude Code
   交互式（非 fixture）长会话仅做过一次冒烟。
 
+## 校验与发布门禁摘要
+
+- 安装包：`Basaka_0.1.0_x64-setup.exe`，2,576,021 字节（2.46 MiB），sha256 `548d3107b092fdaac9e98c4401e370bb6cb952fd4379889a1c8d130c3f4a23e6`。
+- 自动化门禁全部通过：Rust 343 测试、clippy 0 warning、Web 140 单测、真实引擎集成 16 场景（含 v0.1 主场景步骤 1–8）、安全矩阵/边界仓库/崩溃恢复/fuzz 测试、1 小时浸泡（5068 事件零缺口、714 次外部提交、RSS 18.0→20.7 MB）。
+- 本机已完成静默安装 → 启动（WebView2 + 连引擎）→ 静默卸载冒烟；干净 Windows 11 的完整 GUI 人工清单见 `docs/RELEASE_CHECKLIST.md`。
+
 ## 致谢与许可
 
 Basaka 基于 Tauri 2、React、Vite、xterm.js、axum、rusqlite、portable-pty 等

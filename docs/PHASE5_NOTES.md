@@ -210,16 +210,17 @@ pnpm --filter @basaka/desktop tauri build
 | Web 单元测试 | `pnpm web:test` | 通过：12 files / 140 tests passed | 2026-12-24 |
 | Web 集成测试（含主场景） | `pnpm web:test:integration` | 通过：3 files / 16 tests passed（engine 4 + merge 4 + main-scenario 8；约 69 s） | 2026-12-24 |
 | 主场景 E2E | `apps/web/tests/integration/main-scenario.e2e.test.ts`（MVP_SCOPE 步骤 1–8） | 通过：8 tests（步骤 1–8 全部断言通过） | 2026-12-24 |
-| 1h 浸泡 | `BASAKA_SOAK_SECONDS=3600 cargo test -p basaka-engine --test phase5_soak -- --ignored --nocapture` | 待 controller 填写 `SOAK_OK ...` 行 | |
+| 1h 浸泡 | `BASAKA_SOAK_SECONDS=3600 cargo test -p basaka-engine --test phase5_soak -- --ignored --nocapture` | 通过（3606 s，1 passed）：`SOAK_OK seconds=3600 events=5068 commits=714 pongs=1904 rss_start_mb=18.0 rss_end_mb=20.7 max_gap=0 health_checks=61 last_seq=5068` | 2026-12-24 |
 | 安装包构建 | `pnpm web:build && pnpm --filter @basaka/desktop tauri build`（见 §2.2） | 通过，产物见 §2.3 | 2026-12-24 |
 | 安装/启动/卸载冒烟 | 见 §2.4 | 通过（本机冒烟） | 2026-12-24 |
 | 干净 Windows 11 GUI 验收 | `RELEASE_CHECKLIST.md` §2 | 待人工执行 | |
 
-### 浸泡占位（controller 回填）
+### 浸泡实测结果（1h，2026-12-24）
 
 ```
 BASAKA_SOAK_SECONDS=3600 cargo test -p basaka-engine --test phase5_soak -- --ignored --nocapture
-SOAK_OK seconds=<filled by controller> events=<...> commits=<...> pongs=<...> rss_start_mb=<...> rss_end_mb=<...> max_gap=0
+SOAK_OK seconds=3600 events=5068 commits=714 pongs=1904 rss_start_mb=18.0 rss_end_mb=20.7 max_gap=0 health_checks=61 last_seq=5068
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3606.38s
 ```
 
 ## 6. 文档与提交范围
@@ -239,4 +240,4 @@ SOAK_OK seconds=<filled by controller> events=<...> commits=<...> pongs=<...> rs
 - 代码签名（无证书，v0.1 不签）。
 - 安装包是否应捆绑引擎二进制并自动拉起引擎（v0.1 明确不做，见 `KNOWN_LIMITS.md` §1）。
 - 修复 `__TAURI_BUNDLE_TYPE` 告警（启用 updater 前）。
-- 1h 浸泡与全部门禁结果回填 §3–§5。
+- 1h 浸泡已跑完并回填 §5（2026-12-24 13:28:38–14:29，RSS 18.0→20.7 MB，max_gap=0）；全部门禁结果见 §3–§5。
