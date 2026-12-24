@@ -162,7 +162,7 @@ pnpm desktop:build                 # Tauri 构建（含打包）
 
 `web:test:integration` 会在 `beforeAll` 中执行
 `cargo build -p basaka-engine --bins`（默认 `RUSTUP_HOME=D:/Rust/.rustup`、
-`CARGO_HOME=F:/.cargo`，可用环境变量覆盖），并在临时目录启动真实
+`CARGO_HOME=D:/Rust/.cargo`，可用环境变量覆盖），并在临时目录启动真实
 `basaka-engine`；首次运行需先编译引擎。
 
 1h 浸泡（可选，夜间/发布前）：

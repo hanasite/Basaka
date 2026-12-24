@@ -39,8 +39,10 @@
   token 轮换 = 重写 `~/.basaka/engine.token` 并重启引擎（无在线轮换）。
 - **Windows token 文件 ACL** 依赖用户目录默认继承，未单独收紧；Unix 上的
   `0600` 未实测。
-- **浏览器防护**：仅接受 loopback `Host`/`Origin`，缺失 `Origin` 时允许（原生
-  客户端）；不做宽松 CORS。CSP 在 Tauri 配置中为 `null`（加载本地 dist 资源）。
+- **浏览器防护**：`Host` 必须为本机 loopback；`Origin` 仅允许任意端口 loopback
+  页面与 Tauri 壳来源（`tauri://localhost`、`http(s)://tauri.localhost`），缺失
+  `Origin` 时允许（原生客户端）；为 Tauri WebView 提供最小 CORS（回显允许来源 +
+  OPTIONS 预检），外域仍拒绝。CSP 在 Tauri 配置中为 `null`（加载本地 dist 资源）。
 - **不执行仓库内的 `.claude` 配置**：hook 只由 Basaka 安装器写入受管配置；用户
   仓库自带的 `.claude` 设置不自动执行（范围未做穷尽验证）。
 - **隔离模式 B（`shared`）有风险**：复用用户真实 Claude 配置目录，会话/transcript

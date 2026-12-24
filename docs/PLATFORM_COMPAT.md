@@ -44,7 +44,7 @@
 |---|---|
 | 传输 | 优先本地 IPC：Windows 命名管道 `\\.\pipe\basaka-<user>`；Unix domain socket `$XDG_RUNTIME_DIR/basaka.sock` 或 `~/.basaka/engine.sock`。WebSocket over TCP `127.0.0.1` 作为备选（Tauri/浏览器调试时）[待确认 v0.1 是否两种都实现] |
 | 认证 | 随机 token（32 字节 hex），写入仅当前用户可读的文件（Unix chmod 0600；Windows 用户目录 ACL 默认继承 [待实测]）；每次请求/握手带 token；支持轮换（文件重写，旧 token 失效）[已实测 2026-12-24：重写 token 文件并重启引擎后，旧 token 对新服务 401、新 token 接受] |
-| 浏览器防护 | 若开 TCP：只绑 `127.0.0.1`、校验 `Origin`（拒绝网页来源）与 `Host`（防 DNS rebinding）、不设宽松 CORS [已实测 2026-12-24：`/rpc`、`/events`、`/hook`、`/ws`（升级前）缺/错 token 均 401，外域 Origin/Host 均 403] |
+| 浏览器防护 | 只绑 `127.0.0.1`、校验 `Host`（防 DNS rebinding）；`Origin` 仅允许任意端口的 loopback 页面（dev server `http://localhost:5173` 等）与 Tauri 壳来源（`tauri://localhost`、`http(s)://tauri.localhost`），外域 403；`OPTIONS` 预检返回 CORS 头（`Access-Control-Allow-Origin` 回显允许来源）。跨源页面仍需 bearer token（网页无法读取 token 文件）[已实测 2026-12-24：`/rpc`、`/events`、`/hook`、`/ws`（升级前）缺/错 token 均 401，外域 Origin/Host 均 403，dev/tauri Origin 预检与请求 200/204] |
 | Hook 回调 | 本地 HTTP handler 同样校验 token，token 经环境变量传给 hook 脚本，不写进命令行（防进程列表泄露）|
 | 权限边界 | 同一用户下已认证客户端同等权限；多客户端同时连接允许；只读/控制分级后续 |
 

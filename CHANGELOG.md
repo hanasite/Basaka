@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Engine CORS / Origin handling for the desktop webview**: the engine only
+  accepted an `Origin` matching its own host+port, so the Tauri shell (dev
+  origin `http://localhost:5173`, packaged origin `http://tauri.localhost` /
+  `tauri://localhost`) got `403` and the browser blocked RPC calls with
+  "Failed to fetch". The engine now allows loopback origins on any port plus
+  the Tauri shell origins, answers `OPTIONS` preflights with CORS headers,
+  and still rejects foreign origins (403). Covered by unit tests and
+  `phase5_security::cors_preflight_and_loopback_tauri_origins_are_allowed`.
+
 ## [0.1.0] - 2026-12-24
 
 First public release. Two Agents. Two Worktrees. One Git Canvas.

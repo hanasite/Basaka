@@ -376,3 +376,128 @@ async fn token_rotation_is_file_rewrite_plus_restart() {
     let _ = server_a.shutdown().await;
     server_b.shutdown().await;
 }
+
+/// Browser-context access from the Tauri webview: the dev server
+/// (`http://localhost:5173`) and packaged shell (`http://tauri.localhost`)
+/// origins may call `/rpc`, `/events` and `/ws` with the bearer token, and
+/// preflight `OPTIONS` requests are answered with CORS headers. Foreign
+/// origins stay rejected.
+#[tokio::test(flavor = "current_thread")]
+async fn cors_preflight_and_loopback_tauri_origins_are_allowed() {
+    let repo = TestRepo::with_initial_commit();
+    let temp = TempDir::new();
+    let engine = spawn_engine(repo.path(), &temp).await;
+    let addr = engine.addr;
+    let token = engine.token.clone();
+    let auth = format!("Bearer {token}");
+
+    // Preflight from the Tauri dev server origin.
+    let preflight = http_request(
+        addr,
+        "OPTIONS",
+        "/rpc",
+        &[
+            ("Origin", "http://localhost:5173"),
+            ("Access-Control-Request-Method", "POST"),
+            ("Access-Control-Request-Headers", "authorization,content-type"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(preflight.status, 204, "{}", preflight.body);
+    let header = |name: &str| {
+        preflight
+            .headers
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    assert_eq!(header("access-control-allow-origin"), "http://localhost:5173");
+    assert!(header("access-control-allow-methods").contains("POST"));
+    assert!(header("access-control-allow-methods").contains("OPTIONS"));
+    assert!(header("access-control-allow-headers").contains("authorization"));
+    assert!(header("access-control-allow-headers").contains("content-type"));
+    assert!(header("vary").contains("Origin"));
+
+    // Real POST from the dev origin succeeds and carries CORS headers.
+    let open_body = json!({
+        "method": "repo.open",
+        "params": { "path": repo.path().to_string_lossy() }
+    })
+    .to_string();
+    let single_origin = [("Origin", "http://localhost:5173"), ("Authorization", auth.as_str())];
+    let dev_post = http_request(addr, "POST", "/rpc", &single_origin, Some(&open_body)).await;
+    assert_eq!(dev_post.status, 200, "{}", dev_post.body);
+    assert!(dev_post.headers.iter().any(|(k, v)| {
+        k == "access-control-allow-origin" && v == "http://localhost:5173"
+    }));
+
+    // Packaged Tauri origin can call /events (and /ws below).
+    let prod_events = http_request(
+        addr,
+        "GET",
+        "/events?since_seq=0",
+        &[
+            ("Origin", "http://tauri.localhost"),
+            ("Authorization", auth.as_str()),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(prod_events.status, 200, "{}", prod_events.body);
+    assert!(prod_events
+        .headers
+        .iter()
+        .any(|(k, v)| k == "access-control-allow-origin" && v == "http://tauri.localhost"));
+
+    // WebSocket upgrade from both webview origins succeeds.
+    assert_eq!(
+        ws_status(
+            addr,
+            &format!("/ws?token={token}"),
+            &[("Origin", "http://localhost:5173")],
+        )
+        .await,
+        101
+    );
+    assert_eq!(
+        ws_status(
+            addr,
+            &format!("/ws?token={token}"),
+            &[("Origin", "tauri://localhost")],
+        )
+        .await,
+        101
+    );
+
+    // Foreign origins are still rejected on preflight, POST, GET and WS.
+    let evil_preflight = http_request(
+        addr,
+        "OPTIONS",
+        "/rpc",
+        &[("Origin", "https://evil.example")],
+        None,
+    )
+    .await;
+    assert_eq!(evil_preflight.status, 403, "{}", evil_preflight.body);
+    assert!(!evil_preflight
+        .headers
+        .iter()
+        .any(|(k, _)| k == "access-control-allow-origin"));
+    let evil_post = http_request(
+        addr,
+        "POST",
+        "/rpc",
+        &[
+            ("Origin", "https://localhost.evil.example"),
+            ("Authorization", auth.as_str()),
+        ],
+        Some(&open_body),
+    )
+    .await;
+    assert_eq!(evil_post.status, 403, "{}", evil_post.body);
+
+    engine.shutdown().await;
+}

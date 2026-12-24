@@ -191,7 +191,7 @@ export function buildEngineBins(): void {
   if (!env.CARGO_HOME) {
     env.CARGO_HOME =
       process.platform === 'win32'
-        ? 'F:/.cargo'
+        ? 'D:/Rust/.cargo'
         : path.join(process.env.HOME ?? tmpdir(), '.cargo');
   }
   try {

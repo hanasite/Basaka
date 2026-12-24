@@ -151,6 +151,8 @@ impl TestRepo {
 pub struct HttpResponse {
     pub status: u16,
     pub body: String,
+    /// Response headers with lowercase names.
+    pub headers: Vec<(String, String)>,
 }
 
 /// Minimal HTTP/1.1 client for loopback server tests. Sends `Connection:
@@ -212,7 +214,19 @@ pub async fn http_request(
     } else {
         raw_body.to_string()
     };
-    HttpResponse { status, body }
+    let headers = head
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            Some((name.trim().to_ascii_lowercase(), value.trim().to_string()))
+        })
+        .collect();
+    HttpResponse {
+        status,
+        body,
+        headers,
+    }
 }
 
 fn decode_chunked(mut raw: &str) -> String {

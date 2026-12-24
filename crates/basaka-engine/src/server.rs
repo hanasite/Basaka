@@ -15,9 +15,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Query, State};
-use axum::http::header::{AUTHORIZATION, HOST, ORIGIN};
+use axum::extract::{Query, Request, State};
+use axum::http::header::{AUTHORIZATION, HOST, ORIGIN, VARY};
 use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -152,6 +153,7 @@ pub async fn start_server(
         .route("/events", get(events_handler))
         .route("/hook", post(hook_handler))
         .route("/ws", get(ws_handler))
+        .layer(middleware::from_fn_with_state(state.clone(), cors_middleware))
         .with_state(state);
 
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -270,17 +272,115 @@ fn host_allowed(headers: &HeaderMap, port: u16) -> bool {
     }
 }
 
-fn origin_allowed(headers: &HeaderMap, port: u16) -> bool {
+/// Whether a browser `Origin` may call the loopback service.
+///
+/// Allowed: any loopback page (dev server on another port such as
+/// `http://localhost:5173`, local tools) and the Tauri webview origins
+/// (`tauri://localhost`, `http://tauri.localhost`, `https://tauri.localhost`).
+/// Cross-origin pages still need the bearer token, which web pages cannot
+/// read, so this does not weaken authentication. Everything else is rejected.
+fn origin_allowed(headers: &HeaderMap, _port: u16) -> bool {
     let Some(origin) = headers.get(ORIGIN) else {
         return true;
     };
     let Ok(origin) = origin.to_str() else {
         return false;
     };
-    let origin = origin.trim();
-    let loopback = format!("http://127.0.0.1:{port}");
-    let localhost = format!("http://localhost:{port}");
-    origin.eq_ignore_ascii_case(&loopback) || origin.eq_ignore_ascii_case(&localhost)
+    origin_is_allowed(origin.trim())
+}
+
+fn origin_is_allowed(origin: &str) -> bool {
+    let lower = origin.to_ascii_lowercase();
+    if lower == "tauri://localhost" {
+        return true;
+    }
+    let Some(rest) = lower
+        .strip_prefix("http://")
+        .or_else(|| lower.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    if rest.contains('/') || rest.contains('@') || rest.contains('?') || rest.contains('#') {
+        return false;
+    }
+    let host = if let Some(stripped) = rest.strip_prefix('[') {
+        let Some((host, port_part)) = stripped.split_once(']') else {
+            return false;
+        };
+        if !port_part.is_empty() {
+            let Some(port) = port_part.strip_prefix(':') else {
+                return false;
+            };
+            if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+                return false;
+            }
+        }
+        format!("[{host}]")
+    } else if let Some((host, port)) = rest.rsplit_once(':') {
+        if host.contains(':')
+            || port.is_empty()
+            || !port.chars().all(|c| c.is_ascii_digit())
+        {
+            return false;
+        }
+        host.to_string()
+    } else {
+        rest.to_string()
+    };
+    matches!(
+        host.as_str(),
+        "127.0.0.1" | "localhost" | "[::1]" | "tauri.localhost"
+    )
+}
+
+/// Outer CORS layer: answers preflight `OPTIONS` requests for allowed
+/// loopback/Tauri origins and attaches `Access-Control-Allow-Origin` to
+/// responses so the Tauri webview (dev server or `tauri.localhost`) can call
+/// the loopback RPC/events endpoints from a browser context.
+async fn cors_middleware(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let headers = req.headers();
+    let origin = headers
+        .get(ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.trim().to_string());
+    let host_ok = host_allowed(headers, state.port);
+    let origin_ok = origin_allowed(headers, state.port);
+
+    if req.method() == axum::http::Method::OPTIONS {
+        if !host_ok {
+            return forbidden("Host header is not a loopback address for this server");
+        }
+        let Some(origin) = origin.filter(|_| origin_ok) else {
+            return forbidden("Origin header is not allowed");
+        };
+        return (
+            StatusCode::NO_CONTENT,
+            [
+                ("access-control-allow-origin", origin),
+                ("access-control-allow-methods", "GET, POST, OPTIONS".to_string()),
+                (
+                    "access-control-allow-headers",
+                    "authorization, content-type".to_string(),
+                ),
+                ("access-control-max-age", "600".to_string()),
+                ("vary", "Origin".to_string()),
+            ],
+        )
+            .into_response();
+    }
+
+    let mut response = next.run(req).await;
+    if let Some(origin) = origin.filter(|_| origin_ok) {
+        if let Ok(value) = origin.parse() {
+            response.headers_mut().insert("access-control-allow-origin", value);
+        }
+        response.headers_mut().insert(VARY, "Origin".parse().unwrap());
+    }
+    response
 }
 
 fn token_ok(headers: &HeaderMap, expected: &str) -> bool {
@@ -1849,17 +1949,35 @@ mod tests {
     }
 
     #[test]
-    fn origin_validation_rejects_browser_origins_except_loopback() {
+    fn origin_validation_allows_loopback_and_tauri_only() {
         let mut headers = HeaderMap::new();
         assert!(origin_allowed(&headers, 1234));
-        headers.insert(ORIGIN, "https://evil.example".parse().unwrap());
-        assert!(!origin_allowed(&headers, 1234));
-        headers.insert(ORIGIN, "http://127.0.0.1:1234".parse().unwrap());
-        assert!(origin_allowed(&headers, 1234));
-        headers.insert(ORIGIN, "http://127.0.0.1:5555".parse().unwrap());
-        assert!(!origin_allowed(&headers, 1234));
-        headers.insert(ORIGIN, "null".parse().unwrap());
-        assert!(!origin_allowed(&headers, 1234));
+        for good in [
+            "http://127.0.0.1:1234",
+            "http://127.0.0.1:5555",
+            "http://localhost:5173",
+            "https://localhost",
+            "http://[::1]:5173",
+            "tauri://localhost",
+            "http://tauri.localhost",
+            "https://tauri.localhost",
+            "TAURI://LOCALHOST",
+        ] {
+            headers.insert(ORIGIN, good.parse().unwrap());
+            assert!(origin_allowed(&headers, 1234), "{good}");
+        }
+        for bad in [
+            "https://evil.example",
+            "http://localhost.evil.example",
+            "http://evil.example:5173",
+            "http://127.0.0.1@evil.example",
+            "http://localhost:51x3",
+            "file://localhost",
+            "null",
+        ] {
+            headers.insert(ORIGIN, bad.parse().unwrap());
+            assert!(!origin_allowed(&headers, 1234), "{bad}");
+        }
     }
 
     #[test]
