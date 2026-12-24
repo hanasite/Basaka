@@ -6,6 +6,7 @@ pub mod config;
 pub mod conversations;
 pub mod hooks;
 pub mod import;
+pub mod logging;
 pub mod memory;
 pub mod merge_gate;
 pub mod projection;
@@ -36,6 +37,10 @@ pub use memory::{
     memory_dir_for_project, memory_dir_for_worktree, read_baseline, scan_memory_dir,
     user_memory_dir_for_worktree, write_baseline, MemoryApplyAction, MemoryApplyFile,
     MemoryApplyOutcome, MemoryApplyResult, MemoryBaseline, MemoryChange, MemoryChanges,
+};
+pub use logging::{
+    export_logs, init_logging, log_line, logs_dir, ExportReport, BASAKA_LOG_DIR_ENV, LOG_FILE_NAME,
+    LOG_ROTATE_BYTES,
 };
 pub use merge_gate::MergeGateRecord;
 pub use projection::{branch_from_head, CommitRow, MergeGateRow, RefRow, RepoRow, WorktreeRow};

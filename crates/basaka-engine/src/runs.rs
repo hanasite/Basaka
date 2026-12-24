@@ -51,6 +51,7 @@ use crate::config::{config_dir_in, memory_baseline_in};
 use crate::conversations::ConversationStore;
 use crate::hooks::{constant_time_eq, HookIngestError, HOOK_TOKEN_ENV, HOOK_URL_ENV};
 use crate::import::{self, ImportOptions, ImportPlan, ImportReport};
+use crate::logging::log_line;
 use crate::memory::{self, MemoryApplyResult, MemoryChanges};
 use crate::projection::DEFAULT_CONVERSATION_PROFILE;
 use crate::pty::{
@@ -240,6 +241,55 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+#[cfg(windows)]
+fn process_alive(pid: u32) -> bool {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut c_void;
+        fn GetExitCodeProcess(handle: *mut c_void, exit_code: *mut u32) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+        fn GetLastError() -> u32;
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    if pid == 0 {
+        return false;
+    }
+    // [pending verification] a recycled pid can look alive; v0.1 reports it
+    // as still running instead of risking killing an unrelated process.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(handle, &mut code);
+        CloseHandle(handle);
+        ok != 0 && code == STILL_ACTIVE
+    }
+}
+
+#[cfg(unix)]
+fn process_alive(pid: u32) -> bool {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const EPERM: i32 = 1;
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    // SAFETY: signal 0 only checks existence/permission, sends nothing.
+    let rc = unsafe { kill(pid as i32, 0) };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(EPERM)
+}
+
+#[cfg(not(any(windows, unix)))]
+fn process_alive(_pid: u32) -> bool {
+    true
+}
+
 /// Retains at most `max_bytes` bytes from the tail of `text`, moving the cut
 /// point forward to the next UTF-8 character boundary.
 fn trim_to_tail(text: &mut String, max_bytes: usize) {
@@ -397,7 +447,7 @@ impl RunManager {
         let hook_base_url = RwLock::new(config.initial_hook_base_url.clone());
         let conversations = ConversationStore::new(store.clone());
         let (output_tx, _) = broadcast::channel(OUTPUT_CHANNEL_CAPACITY);
-        Ok(Self {
+        let manager = Self {
             inner: Arc::new(Inner {
                 config,
                 store,
@@ -409,7 +459,65 @@ impl RunManager {
                 start_lock: tokio::sync::Mutex::new(()),
                 output_tx,
             }),
-        })
+        };
+        manager.reconcile_orphaned_runs()?;
+        Ok(manager)
+    }
+
+    /// Mark runs left in a live state by a crashed previous engine as failed
+    /// (`orphaned`), close them with `run.exited`, and return their
+    /// conversation to `idle`. A process that is still alive is reported but
+    /// never killed. Idempotent: a second call reconciles 0 runs.
+    pub fn reconcile_orphaned_runs(&self) -> Result<usize> {
+        let mut reconciled = 0;
+        for run in self.inner.conversations.list_runs(None)? {
+            if !run.state.is_live() {
+                continue;
+            }
+            let reason = match run.pid {
+                Some(pid) if process_alive(pid) => {
+                    format!("orphaned: process still running (pid {pid}); not killed")
+                }
+                _ => "orphaned: engine restarted".to_string(),
+            };
+            let mut state_event = NewEvent::engine(EventPayload::RunStateChanged(
+                RunStateChangedPayload {
+                    run_id: run.id.clone(),
+                    state: RunState::Failed,
+                    reason: Some(reason.clone()),
+                },
+            ))
+            .with_repo(self.inner.config.repo_id.clone())
+            .with_conversation(run.conversation_id.clone())
+            .with_run(run.id.clone());
+            let mut exit_event = NewEvent::engine(EventPayload::RunExited(RunExitedPayload {
+                run_id: run.id.clone(),
+                exit_code: None,
+                signal: Some("orphaned".to_string()),
+                duration_ms: 0,
+            }))
+            .with_repo(self.inner.config.repo_id.clone())
+            .with_conversation(run.conversation_id.clone())
+            .with_run(run.id.clone());
+            if !run.worktree_id.is_empty() {
+                state_event = state_event.with_worktree(run.worktree_id.clone());
+                exit_event = exit_event.with_worktree(run.worktree_id.clone());
+            }
+            self.inner.store.append(state_event)?;
+            self.inner.store.append(exit_event)?;
+            if let Some(conversation) = self
+                .inner
+                .conversations
+                .get_conversation(&run.conversation_id)?
+            {
+                if conversation.state == ConversationState::Active {
+                    self.append_conversation_state(&run.conversation_id, ConversationState::Idle)?;
+                }
+            }
+            log_line("warn", "run", &format!("{reason} run={}", run.id));
+            reconciled += 1;
+        }
+        Ok(reconciled)
     }
 
     /// Subscribe to raw PTY output chunks for every run of this manager.
@@ -1146,10 +1254,22 @@ impl RunManager {
             manager.drive_run(driven, output_rx, exit_rx).await;
         });
 
-        self.inner
+        let run = self
+            .inner
             .conversations
             .get_run(&run_id)?
-            .ok_or_else(|| BasakaError::Internal(format!("run {run_id} missing after start")))
+            .ok_or_else(|| BasakaError::Internal(format!("run {run_id} missing after start")))?;
+        // Log after reading the projected run so the start log never widens
+        // the race window against early hooks.
+        log_line(
+            "info",
+            "run",
+            &format!(
+                "started run={run_id} conversation={} pid={pid}",
+                conversation.id
+            ),
+        );
+        Ok(run)
     }
 
     async fn drive_run(
@@ -1549,6 +1669,14 @@ impl RunManager {
             }
         }
         drop(st);
+        log_line(
+            "info",
+            "run",
+            &format!(
+                "exited run={} state={target:?} reason={reason} exit_code={:?}",
+                run.run_id, exit.exit_code
+            ),
+        );
         lock_unpoisoned(&self.inner.live).remove(&run.run_id);
     }
 
@@ -1687,6 +1815,7 @@ impl RunManager {
             }
             return Err(BasakaError::Internal(format!("unknown run_id: {run_id}")));
         };
+        log_line("info", "run", &format!("stop requested run={run_id}"));
         {
             let mut st = lock_unpoisoned(&run.state);
             if !st.exited {

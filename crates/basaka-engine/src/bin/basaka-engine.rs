@@ -62,6 +62,10 @@ fn parse_args() -> Result<Cli> {
                 })?;
                 isolation = Some(parse_isolation(&value)?);
             }
+            "--version" | "-V" => {
+                println!("basaka-engine {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
             "--help" | "-h" => {
                 println!(
                     "usage: basaka-engine [--repo <path>] [--port <port>] [--token-file <path>] [--isolation isolated|shared]"

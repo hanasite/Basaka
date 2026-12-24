@@ -38,6 +38,7 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::hooks::HookIngestError;
+use crate::logging::log_line;
 use crate::runs::RunOutputChunk;
 use crate::service::RepoService;
 use crate::watcher::RepoWatcher;
@@ -127,10 +128,16 @@ pub async fn start_server(
     port: u16,
     token: String,
 ) -> Result<RunningServer> {
+    let _ = crate::logging::init_logging();
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
         .await
         .map_err(BasakaError::Io)?;
     let addr = listener.local_addr().map_err(BasakaError::Io)?;
+    log_line(
+        "info",
+        "server",
+        &format!("listening on 127.0.0.1:{}", addr.port()),
+    );
     let hook_url = format!("http://127.0.0.1:{}/hook", addr.port());
     if let Some(service) = &initial {
         service.set_hook_base_url(hook_url);
@@ -431,7 +438,17 @@ async fn rpc_handler(
             Json(json!({ "ok": true, "result": result })),
         )
             .into_response(),
-        Err(err) => rpc_error(err.status, &err.code, &err.message),
+        Err(err) => {
+            log_line(
+                "warn",
+                "rpc",
+                &format!(
+                    "method={} code={} message={}",
+                    request.method, err.code, err.message
+                ),
+            );
+            rpc_error(err.status, &err.code, &err.message)
+        }
     }
 }
 
@@ -466,6 +483,7 @@ async fn dispatch(
                     })?
                     .map_err(RpcCallError::basaka)?;
                 if probe.id() == service.repo_id() {
+                    log_line("info", "repo", &format!("open repo_id={}", service.repo_id()));
                     return Ok(json!({
                         "repo_id": service.repo_id(),
                         "repository": service.repo_info(),
@@ -494,8 +512,10 @@ async fn dispatch(
             }
             // Start monitoring for the new repository, then swap it in;
             // dropping the previous OpenRepo aborts its watcher/reconcile tasks.
+            let repo_id = service.repo_id().to_string();
             let open = OpenRepo::start(service);
             *state.service.write().await = Some(open);
+            log_line("info", "repo", &format!("open repo_id={repo_id}"));
             Ok(result)
         }
         "repo.scan" => {
@@ -836,6 +856,11 @@ async fn dispatch(
                 .merge_execute(&params.params.gate_id)
                 .await
                 .map_err(RpcCallError::basaka)?;
+            log_line(
+                "info",
+                "merge",
+                &format!("execute gate={} state={:?}", gate.id, gate.state),
+            );
             to_value(&gate)
         }
         "merge.cancel" => {
@@ -1395,9 +1420,11 @@ async fn ws_handler(
     upgrade: WebSocketUpgrade,
 ) -> Response {
     if !host_allowed(&headers, state.port) {
+        log_line("warn", "ws", "rejected: host not allowed");
         return forbidden("Host header is not a loopback address for this server");
     }
     if !origin_allowed(&headers, state.port) {
+        log_line("warn", "ws", "rejected: origin not allowed");
         return forbidden("Origin header is not allowed");
     }
     let header_token_ok = bearer_token(&headers)
@@ -1408,6 +1435,7 @@ async fn ws_handler(
         .map(|token| constant_time_eq(token.as_bytes(), state.token.as_bytes()))
         .unwrap_or(false);
     if !header_token_ok && !query_token_ok {
+        log_line("warn", "ws", "rejected: missing or invalid token");
         return unauthorized();
     }
     upgrade.on_upgrade(move |socket| async move {

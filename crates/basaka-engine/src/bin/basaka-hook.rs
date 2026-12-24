@@ -10,6 +10,10 @@ use std::io::Write;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "--version" || arg == "-V") {
+        println!("basaka-hook {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         println!("usage: basaka-hook hook-forward");
         return;
