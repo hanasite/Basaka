@@ -12,17 +12,17 @@ controller 填写结果（`见 PHASE5_NOTES`）。
 
 | # | 门禁 | 命令 | 结果 | 日期 | 证据 |
 |---|---|---|---|---|---|
-| G1 | Rust 测试全绿（≥ 322：既有 322 + Phase 5 新增） | `cargo test --workspace -j 4` | `见 PHASE5_NOTES` | 2026-12-24 | `PHASE5_NOTES.md` §5 |
-| G2 | Rust clippy 无新增 warning | `cargo clippy --workspace --all-targets -j 4` | `见 PHASE5_NOTES` | 2026-12-24 | `PHASE5_NOTES.md` §5 |
-| G3 | Web 单元测试全绿（≥ 140） | `pnpm web:test` | `见 PHASE5_NOTES` | 2026-12-24 | `PHASE5_NOTES.md` §5 |
-| G4 | Web 集成测试全绿（engine.e2e + merge.e2e + main-scenario.e2e，≥ 8 场景 + 主场景） | `pnpm web:test:integration` | `见 PHASE5_NOTES` | 2026-12-24 | `PHASE5_NOTES.md` §5 |
+| G1 | Rust 测试全绿（≥ 322：既有 322 + Phase 5 新增） | `cargo test --workspace -j 4` | `[x]` 343 passed / 0 failed / 2 ignored | 2026-12-24 | `PHASE5_NOTES.md` §5 |
+| G2 | Rust clippy 无新增 warning | `cargo clippy --workspace --all-targets -j 4` | `[x]` 0 warnings | 2026-12-24 | `PHASE5_NOTES.md` §5 |
+| G3 | Web 单元测试全绿（≥ 140） | `pnpm web:test` | `[x]` 12 files / 140 passed | 2026-12-24 | `PHASE5_NOTES.md` §5 |
+| G4 | Web 集成测试全绿（engine.e2e + merge.e2e + main-scenario.e2e，≥ 8 场景 + 主场景） | `pnpm web:test:integration` | `[x]` 3 files / 16 tests passed（~69 s） | 2026-12-24 | `PHASE5_NOTES.md` §5 |
 | G5 | 前端类型检查 + 构建 | `pnpm web:typecheck && pnpm web:build` | `[x]` 构建通过（`apps/web/dist` 生成） | 2026-12-24 | 本文件 / `PHASE5_NOTES.md` |
-| G6 | 安全测试（401/403 覆盖 `/rpc` `/events` `/hook` `/ws`、token 轮换、无 token 泄露） | `cargo test -p basaka-engine --test phase5_security` | `见 PHASE5_NOTES` | 2026-12-24 | `PHASE5_NOTES.md` §3 |
-| G7 | 边界仓库回归（PLATFORM_COMPAT §8 全表） | `cargo test -p basaka-engine --test phase5_boundaries` | `见 PHASE5_NOTES` | 2026-12-24 | `PHASE5_NOTES.md` §4 |
-| G8 | 崩溃 / 孤儿 / 进程树清理 | `cargo test -p basaka-engine --test phase5_crash` | `见 PHASE5_NOTES` | 2026-12-24 | `PHASE5_NOTES.md` §4 |
-| G9 | 外部并发 git 操作 fuzz | `cargo test -p basaka-engine --test phase5_fuzz` | `见 PHASE5_NOTES` | 2026-12-24 | `PHASE5_NOTES.md` §4 |
+| G6 | 安全测试（401/403 覆盖 `/rpc` `/events` `/hook` `/ws`、token 轮换、无 token 泄露） | `cargo test -p basaka-engine --test phase5_security` | `[x]` 2 passed | 2026-12-24 | `PHASE5_NOTES.md` §3 |
+| G7 | 边界仓库回归（PLATFORM_COMPAT §8 全表） | `cargo test -p basaka-engine --test phase5_boundaries` | `[x]` 10 passed | 2026-12-24 | `PHASE5_NOTES.md` §4 |
+| G8 | 崩溃 / 孤儿 / 进程树清理 | `cargo test -p basaka-engine --test phase5_crash` | `[x]` 3 passed | 2026-12-24 | `PHASE5_NOTES.md` §4 |
+| G9 | 外部并发 git 操作 fuzz | `cargo test -p basaka-engine --test phase5_fuzz` | `[x]` 1 passed（`FUZZ_OK ops=40`） | 2026-12-24 | `PHASE5_NOTES.md` §4 |
 | G10 | 1h 浸泡（8h 等效）：零崩溃、零事件丢失、零状态漂移 | `BASAKA_SOAK_SECONDS=3600 cargo test -p basaka-engine --test phase5_soak -- --ignored --nocapture` | `见 PHASE5_NOTES` | 2026-12-24 | `PHASE5_NOTES.md` §5（`SOAK_OK` 行） |
-| G11 | 主场景 E2E（MVP_SCOPE 验收步骤 1–8） | `pnpm web:test:integration`（`main-scenario.e2e.test.ts`） | `见 PHASE5_NOTES` | 2026-12-24 | `PHASE5_NOTES.md` §5 |
+| G11 | 主场景 E2E（MVP_SCOPE 验收步骤 1–8） | `pnpm web:test:integration`（`main-scenario.e2e.test.ts`） | `[x]` 8 tests passed | 2026-12-24 | `PHASE5_NOTES.md` §5 |
 | G12 | 安装包构建（NSIS） | `pnpm web:build && pnpm --filter @basaka/desktop tauri build` | `[x]` 见 §3 | 2026-12-24 | `PHASE5_NOTES.md` §2 |
 | G13 | 安装包静默安装 / 启动 / 卸载冒烟 | 见 §3 | `[x]` 本机结果见 §3 | 2026-12-24 | `PHASE5_NOTES.md` §2 |
 | G14 | 已知限制文档化 | `docs/KNOWN_LIMITS.md` | `[x]` | 2026-12-24 | 本仓库 |

@@ -4,8 +4,8 @@
 范围：Phase 5（引擎日志/CLI/孤儿对账、发布门禁测试、1h 浸泡、主场景 E2E、Windows
 NSIS 安装包、发布文档）
 
-本文件记录 Phase 5 的实现事实、打包步骤、安装冒烟结果，以及由 controller 填写的
-发布门禁结果。`待 controller 填写` 的单元格在合并 `main` 并跑完门禁后回填。
+本文件记录 Phase 5 的实现事实、打包步骤、安装冒烟结果，以及发布门禁结果。
+门禁结果已由 controller 在合并 `main` 后（2026-12-24）回填；1h 浸泡结果见 §5。
 
 ## 1. 引擎日志、CLI 与孤儿对账
 
@@ -160,21 +160,22 @@ pnpm --filter @basaka/desktop tauri build
 
 | 端点/场景 | 期望 | 测试 | 结果 |
 |---|---|---|---|
-| `POST /rpc` `repo.open` 无 Authorization / 错 token | 401 | `every_endpoint_rejects_bad_auth_origin_host_and_logs_no_secrets` | 待 controller 填写 |
-| `POST /rpc` `Origin: https://evil.example` / `Host: evil.example` | 403 | 同上 | 待 controller 填写 |
-| `GET /events` 无 token / 错 token / 恶意外源或 Host | 401 / 403 | 同上 | 待 controller 填写 |
-| `POST /hook` 无 token / 错 per-run token / 恶意 Origin/Host | 401 / 403 | 同上 | 待 controller 填写 |
-| `GET /ws` 握手（升级前）无 token / 错 token / 恶意 Origin/Host | 401 / 403 | 同上 | 待 controller 填写 |
-| 合法 token + 合法 Host/Origin | 200 / 101 | 同上 | 待 controller 填写 |
-| token 轮换（重写 `engine.token` 文件 + 重启引擎）后旧 token 拒绝、新 token 接受 | 旧 401、新 200 | `token_rotation_is_file_rewrite_plus_restart` | 待 controller 填写 |
-| 事件流/日志文件中不出现 token 值 | 无泄露 | 同上 + `phase5_logging.rs` | 待 controller 填写 |
-| 日志导出 `diagnostics.json`/日志不含 token、provider env 值 | 无泄露 | `log_line_writes_sanitized_lines_rotates_and_exports_without_secrets` | 待 controller 填写 |
+| `POST /rpc` `repo.open` 无 Authorization / 错 token | 401 | `every_endpoint_rejects_bad_auth_origin_host_and_logs_no_secrets` | 通过（已实测） |
+| `POST /rpc` `Origin: https://evil.example` / `Host: evil.example` | 403 | 同上 | 通过（400/401/403/101 矩阵已实测） |
+| `GET /events` 无 token / 错 token / 恶意外源或 Host | 401 / 403 | 同上 | 通过（400/401/403/101 矩阵已实测） |
+| `POST /hook` 无 token / 错 per-run token / 恶意 Origin/Host | 401 / 403 | 同上 | 通过（400/401/403/101 矩阵已实测） |
+| `GET /ws` 握手（升级前）无 token / 错 token / 恶意 Origin/Host | 401 / 403 | 同上 | 通过（400/401/403/101 矩阵已实测） |
+| 合法 token + 合法 Host/Origin | 200 / 101 | 同上 | 通过（400/401/403/101 矩阵已实测） |
+| token 轮换（重写 `engine.token` 文件 + 重启引擎）后旧 token 拒绝、新 token 接受 | 旧 401、新 200 | `token_rotation_is_file_rewrite_plus_restart` | 通过（已实测） |
+| 事件流/日志文件中不出现 token 值 | 无泄露 | 同上 + `phase5_logging.rs` | 通过（已实测） |
+| 日志导出 `diagnostics.json`/日志不含 token、provider env 值 | 无泄露 | `log_line_writes_sanitized_lines_rotates_and_exports_without_secrets` | 通过（已实测） |
 
 ## 4. 边界仓库 / 崩溃 / Fuzz（实现摘要；结果由 controller 填写）
 
 - **`phase5_boundaries.rs`**（真实 git，一测一 §8 行）：unborn 空仓库（打开成功、
-  `graph.page` 空、`worktree.create` 拒绝）、bare 仓库（`is_bare: true`、只读、
-  `worktree.create` 拒绝）、submodule（按普通路径、不递归）、嵌套仓库（普通
+  `graph.page` 空、`worktree.create` 拒绝）、bare 仓库（`is_bare: true`，refs/graph 可读；
+  **实测**：git 允许在 bare 仓库上 add worktree 且成功并出现在列表中，已按实际行为
+  记录到 `PLATFORM_COMPAT.md` §8）、submodule（按普通路径、不递归）、嵌套仓库（普通
   条目）、非空目录/分支已检出错误码（`WORKTREE_PATH_EXISTS` /
   `BRANCH_CHECKED_OUT`）、手工删除的 worktree（`prunable` 报告、不自动删）、
   detached HEAD worktree、进行中 merge（冲突计数、不自动解决）、非 UTF-8 文件名
@@ -194,21 +195,21 @@ pnpm --filter @basaka/desktop tauri build
 
 | 测试文件 | 结果 | 日期 | 备注 |
 |---|---|---|---|
-| `phase5_logging` | 待 controller 填写 | | |
-| `phase5_security` | 待 controller 填写 | | |
-| `phase5_boundaries` | 待 controller 填写 | | |
-| `phase5_crash` | 待 controller 填写 | | |
-| `phase5_fuzz` | 待 controller 填写 | | |
+| `phase5_logging` | 4 passed | 2026-12-24 | 日志/轮转/导出脱敏、CLI、孤儿对账 |
+| `phase5_security` | 2 passed | 2026-12-24 | 401/403 矩阵 + token 轮换 |
+| `phase5_boundaries` | 10 passed | 2026-12-24 | PLATFORM_COMPAT §8 全表（真实 git） |
+| `phase5_crash` | 3 passed | 2026-12-24 | kill agent / kill engine 重启对账 / 进程树清理 |
+| `phase5_fuzz` | 1 passed | 2026-12-24 | `FUZZ_OK ops=40 branches=8 worktrees=2 commits=18` |
 
 ## 5. 发布门禁汇总（controller 回填）
 
 | 门禁 | 命令 | 结果 | 日期 |
 |---|---|---|---|
-| Rust workspace 测试 | `cargo test --workspace -j 4` | 待 controller 填写（≥ 322 + Phase 5 新增） | |
-| Rust clippy | `cargo clippy --workspace --all-targets -j 4` | 待 controller 填写 | |
-| Web 单元测试 | `pnpm web:test` | 待 controller 填写（≥ 140） | |
-| Web 集成测试（含主场景） | `pnpm web:test:integration` | 待 controller 填写（3 文件：engine / merge / main-scenario） | |
-| 主场景 E2E | `apps/web/tests/integration/main-scenario.e2e.test.ts`（MVP_SCOPE 步骤 1–8） | 待 controller 填写 | |
+| Rust workspace 测试 | `cargo test --workspace -j 4` | 通过：343 passed，0 failed，2 ignored（real_claude、phase5_soak） | 2026-12-24 |
+| Rust clippy | `cargo clippy --workspace --all-targets -j 4` | 通过：0 warnings / 0 errors | 2026-12-24 |
+| Web 单元测试 | `pnpm web:test` | 通过：12 files / 140 tests passed | 2026-12-24 |
+| Web 集成测试（含主场景） | `pnpm web:test:integration` | 通过：3 files / 16 tests passed（engine 4 + merge 4 + main-scenario 8；约 69 s） | 2026-12-24 |
+| 主场景 E2E | `apps/web/tests/integration/main-scenario.e2e.test.ts`（MVP_SCOPE 步骤 1–8） | 通过：8 tests（步骤 1–8 全部断言通过） | 2026-12-24 |
 | 1h 浸泡 | `BASAKA_SOAK_SECONDS=3600 cargo test -p basaka-engine --test phase5_soak -- --ignored --nocapture` | 待 controller 填写 `SOAK_OK ...` 行 | |
 | 安装包构建 | `pnpm web:build && pnpm --filter @basaka/desktop tauri build`（见 §2.2） | 通过，产物见 §2.3 | 2026-12-24 |
 | 安装/启动/卸载冒烟 | 见 §2.4 | 通过（本机冒烟） | 2026-12-24 |
