@@ -12,7 +12,9 @@
       {
         "title": "Basaka",
         "width": 1440,
-        "height": 900
+        "height": 900,
+        "minWidth": 1024,
+        "minHeight": 680
       }
     ],
     "security": {
@@ -20,7 +22,14 @@
     }
   },
   "bundle": {
-    "active": false,
+    "active": true,
+    "targets": ["nsis"],
+    "publisher": "Basaka contributors",
+    "copyright": "Copyright (c) 2026 Basaka contributors",
+    "category": "DeveloperTool",
+    "shortDescription": "Git commit graph with worktrees and Claude Code sessions",
+    "longDescription": "Basaka is an open-source desktop tool built around a horizontally draggable git commit graph. Branches, worktrees, Claude Code agent sessions, diff review and human-approved merge gates are pinned to the same lanes.",
+    "licenseFile": "../../../LICENSE",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
